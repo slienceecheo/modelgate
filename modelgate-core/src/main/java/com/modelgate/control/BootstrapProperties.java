@@ -14,7 +14,8 @@ public record BootstrapProperties(
         List<ServiceProps> services,
         List<InstanceProps> instances,
         List<RouteProps> routes,
-        TunablesProps tunables) {
+        TunablesProps tunables,
+        List<RateLimitProps> rateLimits) {
 
     public record ServiceProps(String name, String adapterType, String loadBalancer, Boolean enabled) {
     }
@@ -31,6 +32,15 @@ public record BootstrapProperties(
     }
 
     public record RouteProps(String modelAlias, String service, Integer priority, Boolean enabled) {
+    }
+
+    public record RateLimitProps(
+            String scope,
+            String target,
+            String algorithm,
+            Long limit,
+            Long windowMs,
+            Long warmupMs) {
     }
 
     public record TunablesProps(

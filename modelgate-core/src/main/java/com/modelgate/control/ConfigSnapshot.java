@@ -1,5 +1,7 @@
 package com.modelgate.control;
 
+import com.modelgate.ratelimit.RateLimitRule;
+
 import java.util.List;
 import java.util.Map;
 
@@ -11,13 +13,21 @@ public record ConfigSnapshot(
         List<ServiceDef> services,
         List<InstanceDef> instances,
         List<RouteDef> routes,
-        Tunables tunables) {
+        Tunables tunables,
+        List<RateLimitRule> rateLimits) {
 
     public ConfigSnapshot {
         services = services == null ? List.of() : List.copyOf(services);
         instances = instances == null ? List.of() : List.copyOf(instances);
         routes = routes == null ? List.of() : List.copyOf(routes);
         tunables = tunables == null ? Tunables.defaults() : tunables;
+        rateLimits = rateLimits == null ? List.of() : List.copyOf(rateLimits);
+    }
+
+    /** Convenience for callers with no rate limit rules. */
+    public ConfigSnapshot(List<ServiceDef> services, List<InstanceDef> instances, List<RouteDef> routes,
+            Tunables tunables) {
+        this(services, instances, routes, tunables, List.of());
     }
 
     /** One upstream service: a (protocol, adapter) pair the gateway can talk to. */

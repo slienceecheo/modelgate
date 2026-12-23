@@ -23,7 +23,8 @@ public class BootstrapConfigLoader {
                 services(),
                 instances(),
                 routes(),
-                tunables());
+                tunables(),
+                rateLimits());
     }
 
     private List<ConfigSnapshot.ServiceDef> services() {
@@ -86,6 +87,23 @@ public class BootstrapConfigLoader {
                 source.healthIntervalMs() == null ? def.healthIntervalMs() : source.healthIntervalMs(),
                 source.healthFailureThreshold() == null ? def.healthFailureThreshold() : source.healthFailureThreshold(),
                 source.retryMaxAttempts() == null ? def.retryMaxAttempts() : source.retryMaxAttempts());
+    }
+
+    private List<com.modelgate.ratelimit.RateLimitRule> rateLimits() {
+        List<BootstrapProperties.RateLimitProps> source = properties.rateLimits();
+        if (source == null) {
+            return List.of();
+        }
+        return source.stream()
+                .filter(r -> r.limit() != null && r.limit() > 0)
+                .map(r -> new com.modelgate.ratelimit.RateLimitRule(
+                        r.scope(),
+                        r.target(),
+                        r.algorithm(),
+                        r.limit(),
+                        r.windowMs() == null ? 1_000 : r.windowMs(),
+                        r.warmupMs() == null ? 0 : r.warmupMs()))
+                .toList();
     }
 
     private static boolean enabled(Boolean value) {
