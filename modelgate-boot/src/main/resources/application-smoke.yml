@@ -1,0 +1,26 @@
+spring:
+  application:
+    name: modelgate
+
+server:
+  address: 127.0.0.1
+  port: 18080
+
+gateway:
+  bootstrap:
+    services:
+      - name: fake
+        adapter-type: openai
+        enabled: true
+    instances:
+      - name: fake-1
+        service: fake
+        base-url: http://127.0.0.1:19999
+        model-name: llama3.1
+        weight: 1
+        enabled: true
+    routes:
+      - model-alias: llama3.1
+        service: fake
+        priority: 1
+        enabled: true
