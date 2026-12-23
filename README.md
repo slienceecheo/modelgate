@@ -157,8 +157,8 @@ model alias → service → candidate endpoints → filter → balance → send 
 ### Circuit breaker: rate, not streak
 
 The breaker trips on the failure **rate** over a sliding window, and only when the window holds at least
-`circuit-min-requests` requests. Ten thousand healthy calls followed by five failures is a 0.83% error rate,
-and the breaker stays closed; a breaker that counted consecutive failures would have tripped on 0.05%. That
+`circuit-min-requests` requests. Ten thousand healthy calls followed by five failures is a 0.05% error rate,
+and the breaker stays closed; a breaker that counted consecutive failures would have tripped on it. That
 distinction is the point of the design, not an implementation detail.
 
 `HALF_OPEN` admits exactly one probe. The permit is released by the probe's outcome, by an explicit release, or

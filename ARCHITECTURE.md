@@ -59,7 +59,7 @@ model alias → service → candidate instances → filter → balance → send 
 ### Decisions worth knowing
 
 **Breaker on failure *rate*, with a minimum volume.** Ten thousand healthy calls followed by five failures is
-a 0.83 % error rate and the breaker stays closed; a streak counter would have tripped at 0.05 %. It opens only
+a 0.05 % error rate and the breaker stays closed; a streak counter would have tripped on the fifth. It opens only
 once the window holds at least `circuitMinRequests` requests. `HALF_OPEN` admits exactly one probe, whose
 permit is released by the outcome, by `release()`, or by `circuitProbeTimeoutMs` elapsing.
 
