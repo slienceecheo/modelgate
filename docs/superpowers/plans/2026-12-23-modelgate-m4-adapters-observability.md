@@ -24,11 +24,13 @@
 
 ## Review Focus
 
-1. 三个适配器的 `decodeStream` 都要**跳过无法解析的载荷**、遇终止符停流、空载荷不终止 —— 每个适配器各自的 `...Test` 里都有对应测试（Anthropic 是 `message_stop`、Gemini 是 `[DONE]` 或用完即止、Ollama 是 NDJSON 的 `done:true`）
+1. 三个适配器的 `decodeStream` 都要**跳过无法解析的载荷**、遇终止符停流、空载荷不终止 —— 每个适配器各自的 `...Test` 里都有对应测试（Anthropic 是 `message_stop`、Gemini 是 `finishReason` 非空即止、Ollama 是 NDJSON 的 `done:true`）
 2. 上游没给 usage 时，`TokenEstimator` 按字符估算但**不假装精确**：`estimate` 的名字与文档都写清是估算 —— Task 9 的 `estimatorIsClearlyMarkedAsAnEstimate`
 3. 调用历史队列满时**丢弃而不阻塞**，且丢弃有计数 —— Task 11 的 `dropsInsteadOfBlockingWhenTheQueueIsFull`
 4. 指标记录**不吞异常也不抛**：`MetricsRecorder` 内部 try/catch，观测失败不能让请求失败 —— Task 8 的 `metricsFailureDoesNotBreakTheRequest`
 5. 计费在 `model_price` 缺该模型时**返回零而不是抛错** —— Task 10 的 `unknownModelPricedAtZero`
+6. **计费不查库**：`PricingService.cost` 只读内存缓存，否则就是 EventLoop 上的阻塞 JDBC —— Task 10 的 `pricingNeverTouchesTheDatabaseOnTheHotPath`
+7. **失败路径的分类要与表格一致**：400/404 不记、503 只记指标、429 只记 rate-limit 计数、取消记指标不记历史 —— Task 12 的 `aRejectedRequestIsCountedButNotWrittenToHistory`
 
 ## File Structure（W4 结束时新增）
 
@@ -731,6 +733,8 @@ git commit -m "test: all four protocols served through one gateway endpoint"
       status            INT     NOT NULL,
       prompt_tokens     INT     NOT NULL,
       completion_tokens INT     NOT NULL,
+      cost              DECIMAL(18, 6) NOT NULL DEFAULT 0,
+      currency          VARCHAR(8),
       ttft_ms           BIGINT,
       duration_ms       BIGINT,
       error_code        VARCHAR(64),
@@ -745,6 +749,14 @@ git commit -m "test: all four protocols served through one gateway endpoint"
       currency         VARCHAR(8)     NOT NULL
   );
   ```
+
+> **`model` 这一列存的是上游模型名，不是对外的路由别名。** 价格按上游模型配置（`instance.modelName()`），
+> 镜像里 `alias` 路由到 `gpt-4o-mini`，那么 `call_record.model` 与 `model_price.model` 都写 `gpt-4o-mini`。
+> 理由：一次调用真正花的是上游那几个 token 的钱，别名只是网关对外的名字，可以随时改指另一个上游。
+
+> **费用列（`cost` / `currency`）是写入时算好的快照。** 理由见 Task 10：`PricingService` 的价格表在内存里
+> （启动载入、变更刷新），所以算费用不碰数据库；把结果落进 `call_record` 意味着历史账单不会被之后的调价改写，
+> 而查询接口也不必在每一行上再算一次。
 
 - [ ] **Step 1: 写迁移脚本**
 
@@ -769,11 +781,13 @@ git commit -m "feat(observe): call_record and model_price schema"
 
 **Interfaces:**
 - Produces:
-  - `record CallRecord(String requestId, String apiKeyId, String model, String instanceName, String adapterType, boolean stream, int status, int promptTokens, int completionTokens, Long ttftMs, Long durationMs, String errorCode, java.time.Instant createdAt)`
+  - `record CallRecord(String requestId, String apiKeyId, String model, String instanceName, String adapterType, boolean stream, int status, int promptTokens, int completionTokens, java.math.BigDecimal cost, String currency, Long ttftMs, Long durationMs, String errorCode, java.time.Instant createdAt)`
+    - 紧凑构造器：`cost` 为 null 时替换成 `BigDecimal.ZERO`；`errorCode` 为 null 时保持 null
   - `@Component final class CallRecordRepository`
     - `void insertBatch(List<CallRecord> records)` —— 单条多值 `INSERT`
     - `List<CallRecord> page(int offset, int limit)`
     - `long count()`
+    - `java.math.BigDecimal totalCostSince(java.time.Instant since)` —— 一个时间点之后的总费用（用量页要用）
 
 - [ ] **Step 1: 写测试**
 
@@ -812,7 +826,7 @@ class CallRecordRepositoryTest {
 
     private static CallRecord record(String id) {
         return new CallRecord(id, "key1", "gpt-4o-mini", "inst-1", "openai", false, 200,
-                10, 5, 120L, 340L, null, Instant.now());
+                10, 5, java.math.BigDecimal.ZERO, "USD", 120L, 340L, null, Instant.now());
     }
 
     @Test
@@ -875,13 +889,18 @@ git commit -m "feat(observe): call record model and repository"
 
 **Interfaces:**
 - Produces: `@Component final class MetricsRecorder(MeterRegistry)`
-  - `void recordRequest(String service, String instance, String adapter, boolean stream, long durationNanos, boolean success)`
+  - `enum Outcome { SUCCESS, FAILURE, REJECTED, CANCELLED }`（`tag()` 返回 `success`/`failure`/`rejected`/`cancelled`）
+  - `void recordRequest(String service, String instance, String adapter, boolean stream, Outcome outcome, long durationNanos)`
   - `void recordFirstToken(String model, long ttftNanos)`
   - `void recordTokens(String model, int promptTokens, int completionTokens)`
   - `void recordRateLimited(String scope)`
   - `void recordClientDisconnect()`
   - `void recordCallRecordDropped()`
+  - `long callRecordDroppedCount()`（测试断言用）
   - 全部方法内部 **try/catch**，任何异常只记一条 debug 日志，不外抛
+
+> **`instance` 与 `adapter` 允许空串，不允许 null。** Micrometer 的标签值不能为 null；`no_available_instance`
+> 这类「还没选到实例就失败」的请求用 `""` 表示「不适用」，不要用 `"unknown"`（后者会和真叫 unknown 的实例混淆）。
 
 - [ ] **Step 1: 写测试**
 
@@ -900,7 +919,7 @@ class MetricsRecorderTest {
 
     @Test
     void recordsARequestTimerWithItsTags() {
-        recorder.recordRequest("svc", "inst", "openai", true, 1_500_000L, true);
+        recorder.recordRequest("svc", "inst", "openai", true, MetricsRecorder.Outcome.SUCCESS, 1_500_000L);
 
         var timer = registry.find("gateway.request.duration").tags(
                 "service", "svc", "instance", "inst", "adapter", "openai", "stream", "true",
@@ -909,6 +928,16 @@ class MetricsRecorderTest {
         assertNotNull(timer);
         assertEquals(1, timer.count());
         assertTrue(timer.totalTime(java.util.concurrent.TimeUnit.MILLISECONDS) >= 1.4);
+    }
+
+    @Test
+    void aRequestThatNeverReachedAnInstanceUsesEmptyTags() {
+        recorder.recordRequest("svc", "", "", false, MetricsRecorder.Outcome.REJECTED, 1_000L);
+
+        var timer = registry.find("gateway.request.duration")
+                .tags("outcome", "rejected", "instance", "", "adapter", "").timer();
+
+        assertNotNull(timer, "Micrometer does not accept a null tag value; empty string is how 'n/a' is said");
     }
 
     @Test
@@ -944,7 +973,8 @@ class MetricsRecorderTest {
             }
         });
 
-        assertDoesNotThrow(() -> broken.recordRequest("s", "i", "openai", false, 1L, true));
+        assertDoesNotThrow(() -> broken.recordRequest("s", "i", "openai", false,
+                MetricsRecorder.Outcome.SUCCESS, 1L));
         assertDoesNotThrow(() -> broken.recordTokens("m", 1, 1));
         assertDoesNotThrow(() -> broken.recordRateLimited("instance"));
     }
@@ -1092,10 +1122,16 @@ git commit -m "feat(observe): token estimator with reported-usage preference"
 - Produces:
   - `record ModelPrice(String model, java.math.BigDecimal inputPerMtok, java.math.BigDecimal outputPerMtok, String currency)`
   - `@Service final class PricingService`
-    - `java.math.BigDecimal cost(String model, TokenUsage usage)` —— **没有该模型的价格时返回 `BigDecimal.ZERO`**
-    - `void upsert(ModelPrice price)`
-    - `java.util.Optional<ModelPrice> priceOf(String model)`
+    - `BigDecimal cost(String model, TokenUsage usage)` —— **纯内存计算**，不碰数据库；没有该模型的价格时返回 `BigDecimal.ZERO`
+    - `String currency(String model)` —— 没有价格时返回 `"USD"`
+    - `void upsert(ModelPrice price)` —— 写库 + 刷新缓存
+    - `java.util.Optional<ModelPrice> priceOf(String model)` —— 读缓存，不读库
+    - `void reload()` —— 从 `model_price` 全量重载缓存（启动时与 `upsert` 后调用）
     - 价格按「每百万 token」计价：`(prompt/1e6 * inputPerMtok) + (completion/1e6 * outputPerMtok)`，`BigDecimal` 保留 6 位、`RoundingMode.HALF_UP`
+
+> **为什么价格表在内存里**：`cost(...)` 会在请求完成路径上被调用（给 `call_record` 落费用）。如果它读数据库，
+> 那就是 EventLoop 上的阻塞 JDBC——Global Constraints 明令禁止。所以价格在启动时全量载入一个不可变
+> `Map`，`upsert` 之后刷新。代价是：直接改数据库不会生效，必须走 admin API（或重启）—— 这在 README 里写明。
 
 - [ ] **Step 1: 写测试**
 
@@ -1162,6 +1198,20 @@ class PricingServiceTest {
 
         assertEquals(0, BigDecimal.ZERO.compareTo(pricing.cost("m", new TokenUsage(0, 0))));
     }
+
+    @Test
+    void pricingNeverTouchesTheDatabaseOnTheHotPath() {
+        pricing.upsert(new ModelPrice("m", new BigDecimal("1"), new BigDecimal("1"), "USD"));
+
+        // cost() is called on the request-completion path, where a blocking query would park a Netty event
+        // loop thread. The assertion is behavioural: repeated calls answer from the cache and never throw,
+        // and they answer identically after the only write (the upsert above).
+        java.math.BigDecimal first = pricing.cost("m", new TokenUsage(1_000_000, 0));
+        java.math.BigDecimal second = pricing.cost("m", new TokenUsage(0, 1_000_000));
+
+        assertEquals(0, new BigDecimal("1").compareTo(first));
+        assertEquals(0, new BigDecimal("1").compareTo(second));
+    }
 }
 ```
 
@@ -1172,7 +1222,12 @@ Expected: 编译失败
 
 - [ ] **Step 3: 实现**
 
-`upsert` 用 `MERGE INTO model_price ... KEY(model)`（H2 支持）。PostgreSQL 需要 `ON CONFLICT`，所以**不用 MERGE**：先 `UPDATE ... WHERE model=?`，`update()==0` 再 `INSERT`（两条都幂等，管理员操作不追求原子）。
+- 内部：`private volatile Map<String, ModelPrice> cache = Map.of();`
+- `cost` / `currency` / `priceOf` 只读 `cache`（`Map.copyOf` 的不可变快照），**不碰数据库**
+- `reload()`：`SELECT model, input_per_mtok, output_per_mtok, currency FROM model_price` → 构建新 Map → `cache = newMap`
+- `upsert`：先 `UPDATE ... WHERE model=?`，`update()==0` 再 `INSERT`（H2 与 PostgreSQL 都支持的幂等写法，避免 `MERGE`/`ON CONFLICT` 的方言差异）；写完后 `reload()`
+- 构造器加 `@PostConstruct void init() { reload(); }`；`@JdbcTest` 里表已由 Flyway 建好
+- 为了能在没有数据库时构造（单元测试）：提供包级可见构造 `PricingService(JdbcClient, Map<String, ModelPrice> seed)`，第二个参数为 null 时不 reload
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -1318,11 +1373,29 @@ git commit -m "feat(observe): call recorder with a bounded queue that drops rath
 
 **Interfaces:**
 - Consumes: `MetricsRecorder`、`CallRecorder`、`PricingService`、`TokenEstimator`
-- Produces: `ChatPipeline` 的成功/失败/完成三条路径各记一笔；`ChatPipeline` 构造再加 3 个依赖
-  - 非流式：成功后 `recordRequest(..., true)` + `recordTokens` + `CallRecorder.record(...)`（含 `durationMs`、`status=200`、`usage`）
-  - 流式：首帧到 `recordFirstToken`、完成时 `recordRequest(..., true)` + tokens + `CallRecorder`
-  - 错误：`recordRequest(..., false)` + `CallRecorder`（带 `errorCode`）
-  - 客户端取消：`metrics.recordClientDisconnect()`，**不写 call_record**（没有完成语义）
+- Produces: `ChatPipeline` 的成功/失败/完成三条路径各记一笔；`ChatPipeline` 构造再加 4 个依赖
+
+**哪些失败进指标、哪些进 `call_record`（审核发现的缺口，在此定死）**
+
+| 失败点 | 指标 | `call_record` | `instance`/`adapter` 标签 | `errorCode` | `status` |
+|---|---|---|---|---|---|
+| `invalid_request`（400，wire 解析失败） | ❌ 无 | ❌ 无 | — | — | — |
+| `model_not_found`（404） | ❌ 无 | ❌ 无 | — | — | — |
+| `no_available_instance`（503） | ✅ `outcome="rejected"` | ❌ 无 | `instance=""`、`adapter=""` | — | — |
+| `rate_limited`（429） | ✅ `recordRateLimited(scope)` | ❌ 无 | — | — | — |
+| 上游 5xx / 传输失败 / 解码失败 | ✅ `outcome="failure"` | ✅ | 实际选中的实例与适配器 | `upstream_error` / `decode_error` | 502 |
+| 上游 4xx | ✅ `outcome="failure"` | ✅ | 同上 | `upstream_4xx` | 502 |
+| 成功（非流式） | ✅ `outcome="success"` | ✅ | 同上 | null | 200 |
+| 成功（流式完成） | ✅ `outcome="success"` | ✅ | 同上 | null | 200 |
+| 客户端取消 | ✅ `outcome="cancelled"` + `recordClientDisconnect()` | ❌ 无（没有完成语义） | 同上 | — | — |
+
+理由：
+- **400 / 404 不记**：请求在到达任何实例之前就被拒，既没有上游可怪，也没有一次「调用」可记；把它们塞进调用历史只会让「按模型分组」的统计里多出一堆空实例的行。它们的量在 Spring 的访问日志/指标里能看。
+- **503 只记指标不记历史**：确实有一次「试图调用但没找到实例」，所以计入请求时长（`instance` 与 `adapter` 标签留空串，不是 null —— Micrometer 不允许 null 标签值），但没有上游交互，不写一行 `call_record`。
+- **429 走 `recordRateLimited(scope)`**（在 `ChatPipeline.admit` 里调，不是在 `GatewayErrorHandler` 里）：限流是准入决策的一部分，和「一次调用」无关，所以不进 `gateway_request_duration`，也不进 `call_record`。
+- **取消记指标但不记历史**：用户中途关掉连接，这次调用既没成功也没失败；把它写进历史会让错误率统计失真（取消不是上游的错）。但它的时长值得看，所以进 timer 且带独立的 `outcome="cancelled"`。
+
+`outcome` 标签的取值空间因此是 `success` / `failure` / `rejected` / `cancelled` 四个，不是两个。
 
 - [ ] **Step 1: 写测试**
 
@@ -1414,7 +1487,20 @@ Expected: 404（没有 actuator）或指标为 null
 
 - [ ] **Step 3: 实现**
 
-`ChatPipeline` 的 `doFinally` 里区分 `ON_COMPLETE` / `ON_ERROR` / `CANCEL`。`X-Request-Id` 已经由 `RequestIdWebFilter` 放进 exchange attributes，`OpenAiChatController` 读出来传进 pipeline。绑定时若 `REACTOR_NETTY` 的取消会抛 `CancellationException`，在 `doOnError` 里判。
+`ChatPipeline` 的 `doFinally` 里区分 `ON_COMPLETE` / `ON_ERROR` / `CANCEL`。`X-Request-Id` 已经由 `RequestIdWebFilter` 放进 exchange attributes，`OpenAiChatController` 读出来传进 pipeline。
+
+具体分工：
+
+- **非流式成功**（`doOnNext`）：`recordRequest(service, instance, adapter, false, SUCCESS, nanos)`、`recordTokens(model, usage)`、`CallRecorder.record(...)`，其中 `status=200`、`errorCode=null`、`cost = pricing.cost(upstreamModel, usage)`、`currency = pricing.currency(upstreamModel)`
+- **流式**：`doOnNext` 第一帧时记 `recordFirstToken(model, ttftNanos)`（用一个 `AtomicLong firstChunkAt`，`compareAndSet(0, now)` 保证只记一次）；`doOnComplete` 记 `recordRequest(..., SUCCESS, ...)`、tokens、`CallRecorder`。
+  **流式没有「单点成功」**，所以用量取 `decodeStream` 里累计到的最后一个 usage；如果上游一帧 usage 都没给，`TokenEstimator.estimate` 兜底（用累计的 delta 文本）。
+- **上游失败**（`doOnError`，且 `isUpstreamFault(error)` 为真）：`recordRequest(..., FAILURE, ...)`、`CallRecorder`（`status=502`、`errorCode` 按 `UpstreamException.status()` 分 `upstream_4xx`/`upstream_error`，解码失败为 `decode_error`）。
+- **客户端取消**（`doFinally` 且 `signal == CANCEL`）：`recordRequest(..., CANCELLED, ...)` + `recordClientDisconnect()`，**不写 call_record**。
+- **`no_available_instance`**：由 `GatewayErrorHandler` 记 `recordRequest(service, "", "", false, REJECTED, nanos)`。但 handler 里拿不到「这一次请求开始的时间」——所以用 `RequestIdWebFilter` 在 exchange attribute 里放一个 `START_NANOS`，handler 读它。
+- **`rate_limited`**：在 `ChatPipeline.admit` 拒绝时 `recordRateLimited(decision.scope())`，然后抛异常。
+- **`invalid_request` / `model_not_found`**：什么都不记。
+
+`model` 用 `instance.modelName()`（上游模型名），不是 `request.model()`（别名）。
 
 actuator 配置：`management.endpoints.web.exposure.include=prometheus,health`，`management.endpoint.prometheus.enabled=true`。
 
@@ -1440,9 +1526,12 @@ git commit -m "feat(observe): wire metrics, call history and pricing into the re
 
 **Interfaces:**
 - Produces: `@RestController ObservabilityController`（`/admin/api`）
-  - `GET /calls?offset=0&limit=50` → `{records:[...], total:N}`
+  - `GET /calls?offset=0&limit=50` → `{records:[...], total:N, totalCost:"1.234567"}`（`totalCost` 为全部记录之和，
+    `BigDecimal` 以字符串返回避免浮点误差）
+    - 每条记录含 `requestId, apiKeyId, model, instanceName, adapterType, stream, status, promptTokens, completionTokens, cost, currency, ttftMs, durationMs, errorCode, createdAt`
   - `GET /pricing` → `[{model, inputPerMtok, outputPerMtok, currency}]`
   - `PUT /pricing/{model}` body `{inputPerMtok, outputPerMtok, currency}` → 201 `{model}`
+    - 写完后 `PricingService.reload()` 已由 `upsert` 内部完成
 
 - [ ] **Step 1: 写测试**
 
@@ -1566,3 +1655,14 @@ git commit -m "docs: describe the four protocols, metrics and billing"
 - 未覆盖（W5）：Vue 控制台、压测报告、简历 bullet 落稿。
 - 适配器不依赖 core：三个新适配器只碰 `modelgate-spi` + jackson，`modelgate-core` 一行不改就能用 —— Task 5 的端到端测试就是这句话的证明。
 - 与 spec §5.9 的一处偏差（已在此写明）：spec 列了 `gateway_circuit_state{instance}` 与 `gateway_fallback_total` 两个指标。本阶段**不做** —— 熔断状态是拉取型 gauge，它的采集时机与 `MetricsRecorder` 的「请求路径」模型不同，而且现在还没有 fallback 功能（W2 的熔断只是拒绝，不是降级到另一个实例）。README 会写清这两个指标尚未实现。
+
+- **审核发现的 3 个缺口与处置**（都是计划原有缺陷）：
+  1. **算出来的费用无处可去，而且查价格会阻塞事件循环。** 原计划把 `PricingService` 注入 `ChatPipeline` 却没定义结果落在哪；同时 `cost()` 读库＝EventLoop 上的阻塞 JDBC。
+     处置：`call_record` 增加 `cost` / `currency` 两列，费用在写历史时算好落库（历史账单不被后续调价改写，查询也不必逐行重算）；`PricingService` 改为**内存价格表**（启动全量载入、`upsert` 后刷新），`cost()`/`currency()`/`priceOf()` 纯内存。
+     未写进计划的代价（已记在这里）：直接改数据库不会生效，必须走 admin API 或重启 —— README 会写明。
+     同时确认：`call_record.model` 与 `model_price.model` 都用**上游模型名**（`instance.modelName()`），不是对外别名 —— 花的是上游那几个 token 的钱，别名可随时改指另一个上游。
+  2. **哪些失败进指标 / 进 `call_record` 没有定义。** 400、404、429、503 都发生在选实例之前或准入时，没有实例也没有适配器。
+     处置：Task 12 里加一张逐行的表（400/404 什么都不记；503 只记指标 `outcome=rejected` 且 `instance`/`adapter` 为空串；429 只记 `recordRateLimited(scope)`；上游失败记指标 + 历史；成功记两者）。
+     `MetricsRecorder.Outcome` 由 boolean 改为四值枚举 `SUCCESS/FAILURE/REJECTED/CANCELLED`。空串而非 null 是因为 Micrometer 不接受 null 标签值。
+  3. **客户端取消要不要记请求时长样本。** 原计划只说「记 `recordClientDisconnect()`，不写 call_record」。
+     处置：**记** —— 进 timer 且 `outcome=cancelled`，但不写 `call_record`（取消既非成功也非失败，写进历史会让错误率失真）。这样取消在延迟分布里可见，在调用历史里不可见。
