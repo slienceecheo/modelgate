@@ -76,8 +76,12 @@ public final class FailureWindow {
         return bucketCount;
     }
 
-    public long windowMillis() {
-        return windowMillis;
+    /** Drop everything recorded so far. Used when a half-open probe closes the breaker: the old window
+     * describes a failure episode that is over. */
+    public synchronized void reset() {
+        Arrays.fill(requests, 0);
+        Arrays.fill(failures, 0);
+        Arrays.fill(bucketEpoch, NO_EPOCH);
     }
 
     /**
