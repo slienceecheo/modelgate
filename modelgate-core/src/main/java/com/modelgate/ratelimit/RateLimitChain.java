@@ -19,7 +19,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * toward fewer requests reaching upstream, which is the direction a limiter is supposed to err.
  *
  * <p>Asynchronous because the Redis-backed limiters are: the chain returns a Mono and never blocks the caller's
- * thread. Local limiters are wrapped in {@code Mono.fromCallable} and run inline.
+ * thread. Each rule is evaluated on the bounded-elastic scheduler rather than the subscribing thread, because
+ * the Redis limiters do a blocking round trip inside {@code tryAcquire}; running them inline would park a Netty
+ * event loop for the duration of a network call. Local limiters pay one scheduler hop for that, which is a
+ * cheap price for not having the alternative be a stalled event loop.
  */
 @Component
 public class RateLimitChain {
@@ -62,6 +65,7 @@ public class RateLimitChain {
         RateLimiter limiter = registry.forRule(rule);
 
         return Mono.fromCallable(() -> limiter.tryAcquire(context, rule))
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
                 .flatMap(decision -> {
                     if (!decision.allowed()) {
                         // No rollback: everything already charged stays charged.

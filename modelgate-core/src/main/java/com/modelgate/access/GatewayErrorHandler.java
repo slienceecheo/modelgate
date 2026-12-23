@@ -1,6 +1,7 @@
 package com.modelgate.access;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.modelgate.pipeline.RateLimitExceededException;
 import com.modelgate.pipeline.UpstreamException;
 import com.modelgate.route.ModelNotFoundException;
 import com.modelgate.route.NoAvailableInstanceException;
@@ -57,6 +58,11 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
         }
 
         String message = mapping.status() >= 500 ? mapping.publicMessage() : throwable.getMessage();
+        if (throwable instanceof RateLimitExceededException rateLimited) {
+            exchange.getResponse().getHeaders().set("Retry-After",
+                    String.valueOf(Math.max(1,
+                            (long) Math.ceil(rateLimited.retryAfter().toMillis() / 1000.0))));
+        }
         byte[] body = ErrorBody.of(mapper, mapping.type(), mapping.code(), message)
                 .toString().getBytes(StandardCharsets.UTF_8);
         exchange.getResponse().setStatusCode(HttpStatus.valueOf(mapping.status()));
@@ -77,6 +83,9 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
         }
         if (throwable instanceof UpstreamException) {
             return new Mapping(502, "server_error", "upstream_error", "upstream request failed");
+        }
+        if (throwable instanceof RateLimitExceededException) {
+            return new Mapping(429, "rate_limit_error", "rate_limited", "rate limit exceeded");
         }
         if (throwable instanceof ResponseStatusException statusException) {
             return fromStatus(statusException.getStatusCode());

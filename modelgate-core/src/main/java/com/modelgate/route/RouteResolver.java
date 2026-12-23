@@ -57,6 +57,14 @@ public class RouteResolver {
                 .toList();
     }
 
+    /** The rate limit rules that could apply to this instance or this caller. */
+    public java.util.List<com.modelgate.ratelimit.RateLimitRule> rulesFor(String instanceName,
+            String apiKeyId) {
+        return holder.current().rateLimits().stream()
+                .filter(rule -> rule.matchesInstance(instanceName) || rule.matchesApiKey(apiKeyId))
+                .toList();
+    }
+
     private static InstanceView toView(ConfigSnapshot.InstanceDef def) {
         return new InstanceView(
                 def.name(),

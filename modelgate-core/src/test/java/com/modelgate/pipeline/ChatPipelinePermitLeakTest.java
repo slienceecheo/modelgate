@@ -60,14 +60,17 @@ class ChatPipelinePermitLeakTest {
                 new CandidateSelector(circuits, health, List.of(new SmoothWeightedRoundRobin())),
                 new AdapterRegistry(List.of(new ThrowingAdapter())),
                 new UpstreamClient(WebClient.builder().build()),
-                new OutcomeRecorder(circuits, health, new InFlightTracker()));
+                new OutcomeRecorder(circuits, health, new InFlightTracker()),
+                new com.modelgate.ratelimit.RateLimitChain(
+                        new com.modelgate.ratelimit.RateLimiterRegistry(
+                                com.modelgate.ratelimit.RateLimiterFactory.forTest(null, false))));
 
         Thread.sleep(300);
         CanonicalChatRequest request = new CanonicalChatRequest("m",
                 List.of(new CanonicalChatRequest.Message("user", "hi")),
                 false, false, null, null, null, null);
 
-        pipeline.complete(request, null).onErrorComplete().block();
+        pipeline.complete(request, null, null).onErrorComplete().block();
 
         // If the permit had leaked, this breaker would still be HALF_OPEN with probeInFlight=true and the
         // next tryAcquire would be refused until the 60s probe timeout.
