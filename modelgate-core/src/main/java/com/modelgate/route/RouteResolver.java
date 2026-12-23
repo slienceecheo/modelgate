@@ -44,7 +44,7 @@ public class RouteResolver {
             throw new NoAvailableInstanceException(modelAlias);
         }
 
-        return new RoutingPlan(service.adapterType(), candidates);
+        return new RoutingPlan(service.adapterType(), candidates, service.loadBalancer());
     }
 
     /** Model aliases the gateway publicly advertises, one per enabled route, ordered by priority. */

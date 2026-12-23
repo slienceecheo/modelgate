@@ -32,7 +32,8 @@ public class BootstrapConfigLoader {
             return List.of();
         }
         return source.stream()
-                .map(s -> new ConfigSnapshot.ServiceDef(s.name(), s.adapterType(), enabled(s.enabled())))
+                .map(s -> new ConfigSnapshot.ServiceDef(
+                        s.name(), s.adapterType(), s.loadBalancer(), enabled(s.enabled())))
                 .toList();
     }
 

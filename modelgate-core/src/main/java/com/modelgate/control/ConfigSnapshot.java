@@ -21,7 +21,16 @@ public record ConfigSnapshot(
     }
 
     /** One upstream service: a (protocol, adapter) pair the gateway can talk to. */
-    public record ServiceDef(String name, String adapterType, boolean enabled) {
+    public record ServiceDef(String name, String adapterType, String loadBalancer, boolean enabled) {
+
+        public ServiceDef {
+            loadBalancer = loadBalancer == null || loadBalancer.isBlank() ? "swrr" : loadBalancer;
+        }
+
+        /** Convenience for callers that do not care about the balancing policy. */
+        public ServiceDef(String name, String adapterType, boolean enabled) {
+            this(name, adapterType, "swrr", enabled);
+        }
     }
 
     /** One real endpoint behind a service. */

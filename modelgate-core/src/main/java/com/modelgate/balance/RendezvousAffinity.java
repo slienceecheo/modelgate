@@ -30,6 +30,11 @@ public class RendezvousAffinity implements LoadBalancer {
     }
 
     @Override
+    public String name() {
+        return "rendezvous";
+    }
+
+    @Override
     public InstanceView pick(List<InstanceView> candidates, String affinityKey) {
         if (candidates == null || candidates.isEmpty()) {
             throw new IllegalArgumentException("candidates must not be empty");

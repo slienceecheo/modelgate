@@ -22,6 +22,11 @@ public class SmoothWeightedRoundRobin implements LoadBalancer {
     private final Map<String, Integer> currentWeights = new HashMap<>();
 
     @Override
+    public String name() {
+        return "swrr";
+    }
+
+    @Override
     public synchronized InstanceView pick(List<InstanceView> candidates, String affinityKey) {
         if (candidates == null || candidates.isEmpty()) {
             throw new IllegalArgumentException("candidates must not be empty");
