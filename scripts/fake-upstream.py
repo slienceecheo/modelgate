@@ -23,11 +23,43 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode('utf-8')
         payload = json.loads(body) if body else {}
         model = payload.get('model')
+        path = self.path.split('?')[0]
+
+        if path == '/v1/messages':
+            self._json({
+                'id': 'msg_1', 'model': model or 'claude-3-5-sonnet',
+                'content': [{'type': 'text', 'text': 'hello from claude'}],
+                'stop_reason': 'end_turn',
+                'usage': {'input_tokens': 5, 'output_tokens': 2},
+            })
+            return
+        if path.startswith('/v1beta/models/') and path.endswith(':generateContent'):
+            self._json({
+                'candidates': [{'content': {'parts': [{'text': 'hello from gemini'}]},
+                                'finishReason': 'STOP'}],
+                'usageMetadata': {'promptTokenCount': 4, 'candidatesTokenCount': 2},
+            })
+            return
+        if path == '/api/chat':
+            self._json({
+                'model': model or 'llama3.1',
+                'message': {'role': 'assistant', 'content': 'hello from ollama'},
+                'done': True, 'prompt_eval_count': 3, 'eval_count': 2,
+            })
+            return
 
         if payload.get('stream'):
             self._stream(model)
         else:
             self._complete(model)
+
+    def _json(self, payload):
+        encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json;charset=UTF-8')
+        self.send_header('Content-Length', str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
 
     def _stream(self, model):
         frames = [

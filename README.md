@@ -4,9 +4,9 @@ A unified access gateway for large language models: one OpenAI-compatible endpoi
 upstream providers. Requests are routed to a configured endpoint, translated by a protocol adapter, and the
 response — streaming or not — comes back in the OpenAI wire format, so existing SDKs work unchanged.
 
-Current milestone: **M3, rate limiting and a persisted control plane.** Requests pass a rate-limit chain before
-they reach an upstream, and the topology lives in a versioned database table instead of a startup-only file.
-The admin console and the remaining protocol adapters follow.
+Current milestone: **M4, four protocols and observability.** One OpenAI-compatible endpoint in front of four
+upstream protocols (OpenAI, Anthropic, Gemini, Ollama), with per-call metrics, an async call history and token
+pricing. The admin console and the load test report follow.
 
 ## Rate limiting
 
@@ -74,6 +74,55 @@ instances, routes, rate limits, tunables), and rows are only ever appended.
 
 `X-Admin-Token` guards `/admin/**` when `gateway.admin.token` is set. The audit trail records a hash of the
 token, never the token.
+
+## Protocols
+
+Four adapters, one SPI (`ProtocolAdapter`). A service's `adapter-type` picks one; the core never references a
+concrete protocol.
+
+| `adapter-type` | Upstream path | Credential header | Shape notes |
+| --- | --- | --- | --- |
+| `openai` | `POST /v1/chat/completions` | `Authorization` | Baseline |
+| `anthropic` | `POST /v1/messages` | `x-api-key` | system prompt is a top-level field, not a message role; `max_tokens` required |
+| `gemini` | `POST /v1beta/models/{model}:generateContent` | `x-goog-api-key` | model in the path; role `assistant` → `model`; system → `systemInstruction` |
+| `ollama` | `POST /api/chat` | — | NDJSON stream; `done:true` ends it |
+
+Adding a protocol is a new class in `modelgate-adapters` plus a config change; the core does not change. Not
+modelled: tool calling, multimodal content parts, `response_format`, `n`. Tool calling in particular is
+deliberately out of scope — its mapping across four protocols is a large amount of protocol detail and little
+of the backend depth this gateway is about.
+
+## Observability
+
+Micrometer meters, scrapable at `/actuator/prometheus`:
+
+| Meter | Tags | Notes |
+| --- | --- | --- |
+| `gateway.request.duration` | `service`, `instance`, `adapter`, `stream`, `outcome` | `outcome` ∈ `success` / `failure` / `rejected` / `cancelled` |
+| `gateway.ttft` | `model` | streaming time to first token |
+| `gateway.tokens` | `model`, `type` | `type` ∈ `prompt` / `completion` |
+| `gateway.ratelimit.rejected` | `scope` | |
+| `gateway.client.disconnect` | — | |
+| `gateway.call_record.dropped` | — | a full call-record queue drops rather than blocks |
+
+An instance that was never selected (a 503 or a 429) carries `instance=""` and `adapter=""`, not a null — the
+empty string is how "not applicable" is said, and Micrometer does not accept null.
+
+`gateway.circuit_state` and `gateway_fallback` are **not** implemented yet: circuit state is a pull-type gauge
+with a different collection model, and fallback does not exist (the breaker refuses a request, it does not
+route it somewhere else).
+
+**Call history.** `call_record` gets one row per completed call, written by a background flusher — a bounded
+queue (4096) flushed every 500 ms in batches of up to 200. When the queue is full the record is dropped and
+`gateway.call_record.dropped` is incremented: losing an audit row is cheaper than blocking a request behind a
+slow database. `GET /admin/api/calls?offset=&limit=` pages the rows; `totalCost` is the sum of the page's cost
+column.
+
+**Pricing.** `model_price` is per million tokens. The table is cached in memory at startup and refreshed on
+every `PUT /admin/api/pricing/{model}`; `cost` is stamped onto the `call_record` at write time, so a later price
+change never rewrites history. Editing the table by hand does not take effect until the next admin write or a
+restart. An unpriced model costs zero — a gateway that refused to answer over a missing price would be worse
+than one that records zero.
 
 ## The governance chain
 
@@ -230,14 +279,19 @@ instead — substitute the port when running it.
 | --- | --- | --- |
 | POST | `/v1/chat/completions` | Streaming and non-streaming, OpenAI request and response shape |
 | GET | `/v1/models` | Every enabled route alias |
+| GET | `/actuator/prometheus` | Micrometer meters, Prometheus text format |
+| GET | `/admin/api/calls` | Call history, `offset`/`limit`; `{records, total, totalCost}` |
+| GET | `/admin/api/pricing` | Every price in the cache |
+| PUT | `/admin/api/pricing/{model}` | Upsert a price: `{inputPerMtok, outputPerMtok, currency}` |
 
 Errors use the OpenAI envelope: `{"error":{"message","type","code"}}`. Status codes: `400` invalid request,
-`404` unknown model, `502` upstream failure, `503` no reachable endpoint.
+`404` unknown model, `429` rate limited (with `Retry-After` and `x-ratelimit-*`), `502` upstream failure,
+`503` no reachable endpoint.
 
-## What M3 does not do
+## What M4 does not do
 
-- One protocol (`openai`). Anthropic, Gemini, and Ollama adapters come next.
+- No admin console (a Vue SPA is the next milestone).
 - No warm-up decorator: `warmupMs` is part of the schema but no algorithm reads it.
-- No admin console, no metrics endpoint, no call history, no billing.
+- No fallback routing: the breaker refuses a request, it does not send it to another instance.
 - No tools, multimodal content parts, `response_format`, or `n`. A content array is rejected with a clear
   message rather than silently flattened.

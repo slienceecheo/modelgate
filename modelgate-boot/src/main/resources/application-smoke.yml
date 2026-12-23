@@ -16,6 +16,19 @@ server:
   address: 127.0.0.1
   port: 18080
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: prometheus,health
+  endpoint:
+    prometheus:
+      enabled: true
+  prometheus:
+    metrics:
+      export:
+        enabled: true
+
 gateway:
   redis:
     enabled: true
@@ -23,25 +36,53 @@ gateway:
     token: "dev-admin-token"
   bootstrap:
     services:
-      - name: local
+      - name: openai-svc
         adapter-type: openai
-        load-balancer: swrr
+        enabled: true
+      - name: anthropic-svc
+        adapter-type: anthropic
+        enabled: true
+      - name: gemini-svc
+        adapter-type: gemini
+        enabled: true
+      - name: ollama-svc
+        adapter-type: ollama
         enabled: true
     instances:
-      - name: live
-        service: local
+      - name: openai-1
+        service: openai-svc
+        base-url: http://127.0.0.1:19999
+        model-name: gpt-4o-mini
+        enabled: true
+      - name: anthropic-1
+        service: anthropic-svc
+        base-url: http://127.0.0.1:19999
+        model-name: claude-3-5-sonnet
+        enabled: true
+        headers:
+          x-api-key: sk-ant-local
+      - name: gemini-1
+        service: gemini-svc
+        base-url: http://127.0.0.1:19999
+        model-name: gemini-1.5-flash
+        enabled: true
+        headers:
+          x-goog-api-key: AIza-local
+      - name: ollama-1
+        service: ollama-svc
         base-url: http://127.0.0.1:19999
         model-name: llama3.1
-        weight: 1
         enabled: true
     routes:
-      - model-alias: llama3.1
-        service: local
-        priority: 1
+      - model-alias: gpt-4o-mini
+        service: openai-svc
         enabled: true
-    rate-limits:
-      - scope: instance
-        target: live
-        algorithm: redis-sliding-window
-        limit: 2
-        window-ms: 60000
+      - model-alias: claude-3-5-sonnet
+        service: anthropic-svc
+        enabled: true
+      - model-alias: gemini-1.5-flash
+        service: gemini-svc
+        enabled: true
+      - model-alias: llama3.1
+        service: ollama-svc
+        enabled: true
