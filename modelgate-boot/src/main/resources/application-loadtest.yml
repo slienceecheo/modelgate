@@ -1,0 +1,42 @@
+spring:
+  application:
+    name: modelgate
+  datasource:
+    url: jdbc:h2:mem:modelgate;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+server:
+  address: 127.0.0.1
+  port: 18080
+
+gateway:
+  redis:
+    enabled: false
+  admin:
+    token: ""
+  bootstrap:
+    services:
+      - name: openai-svc
+        adapter-type: openai
+        enabled: true
+    instances:
+      - name: openai-1
+        service: openai-svc
+        base-url: http://127.0.0.1:19999
+        model-name: gpt-4o-mini
+        enabled: true
+    routes:
+      - model-alias: gpt-4o-mini
+        service: openai-svc
+        enabled: true
+    tunables:
+      # load test profile: the point is to measure the gateway, not the breaker. The failure-rate breaker is
+      # disabled by a threshold no traffic can reach; its behaviour is pinned by CircuitBreakerTest instead.
+      circuit-min-requests: 1000000
+      circuit-failure-rate: 1.0
+      circuit-open-ms: 60000
+      circuit-probe-timeout-ms: 60000
+      health-interval-ms: 60000
