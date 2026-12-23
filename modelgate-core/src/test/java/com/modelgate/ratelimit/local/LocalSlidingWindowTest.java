@@ -25,11 +25,11 @@ class LocalSlidingWindowTest {
         LocalSlidingWindow limiter = new LocalSlidingWindow();
         RateLimitRule r = rule(3, 1_000);
 
-        assertTrue(limiter.tryAcquire(ctx(0), r).allowed());
-        assertTrue(limiter.tryAcquire(ctx(0), r).allowed());
-        assertTrue(limiter.tryAcquire(ctx(0), r).allowed());
+        assertTrue(limiter.tryAcquire(ctx(0), r).block().allowed());
+        assertTrue(limiter.tryAcquire(ctx(0), r).block().allowed());
+        assertTrue(limiter.tryAcquire(ctx(0), r).block().allowed());
 
-        RateLimitDecision fourth = limiter.tryAcquire(ctx(0), r);
+        RateLimitDecision fourth = limiter.tryAcquire(ctx(0), r).block();
         assertFalse(fourth.allowed());
         assertTrue(fourth.retryAfter().toMillis() > 0);
     }
@@ -39,8 +39,8 @@ class LocalSlidingWindowTest {
         LocalSlidingWindow limiter = new LocalSlidingWindow();
         RateLimitRule r = rule(5, 1_000);
 
-        assertEquals(4, limiter.tryAcquire(ctx(0), r).remaining());
-        assertEquals(3, limiter.tryAcquire(ctx(0), r).remaining());
+        assertEquals(4, limiter.tryAcquire(ctx(0), r).block().remaining());
+        assertEquals(3, limiter.tryAcquire(ctx(0), r).block().remaining());
     }
 
     @Test
@@ -48,11 +48,11 @@ class LocalSlidingWindowTest {
         LocalSlidingWindow limiter = new LocalSlidingWindow();
         RateLimitRule r = rule(2, 1_000);
 
-        assertTrue(limiter.tryAcquire(ctx(0), r).allowed());
-        assertTrue(limiter.tryAcquire(ctx(500), r).allowed());
-        assertFalse(limiter.tryAcquire(ctx(600), r).allowed());
+        assertTrue(limiter.tryAcquire(ctx(0), r).block().allowed());
+        assertTrue(limiter.tryAcquire(ctx(500), r).block().allowed());
+        assertFalse(limiter.tryAcquire(ctx(600), r).block().allowed());
 
-        assertTrue(limiter.tryAcquire(ctx(1_001), r).allowed());
+        assertTrue(limiter.tryAcquire(ctx(1_001), r).block().allowed());
     }
 
     @Test
@@ -60,8 +60,8 @@ class LocalSlidingWindowTest {
         LocalSlidingWindow limiter = new LocalSlidingWindow();
         RateLimitRule r = rule(1, 1_000);
 
-        assertTrue(limiter.tryAcquire(ctx(0), r).allowed());
-        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "b", 0), r).allowed());
+        assertTrue(limiter.tryAcquire(ctx(0), r).block().allowed());
+        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "b", 0), r).block().allowed());
     }
 
     @Test
@@ -69,9 +69,9 @@ class LocalSlidingWindowTest {
         LocalSlidingWindow limiter = new LocalSlidingWindow();
         RateLimitRule r = new RateLimitRule("api_key", "*", "sliding-window", 1, 1_000, 0);
 
-        assertTrue(limiter.tryAcquire(new RateLimitContext("k1", "a", 0), r).allowed());
-        assertFalse(limiter.tryAcquire(new RateLimitContext("k1", "a", 0), r).allowed());
-        assertTrue(limiter.tryAcquire(new RateLimitContext("k2", "a", 0), r).allowed());
+        assertTrue(limiter.tryAcquire(new RateLimitContext("k1", "a", 0), r).block().allowed());
+        assertFalse(limiter.tryAcquire(new RateLimitContext("k1", "a", 0), r).block().allowed());
+        assertTrue(limiter.tryAcquire(new RateLimitContext("k2", "a", 0), r).block().allowed());
     }
 
     @Test
@@ -81,7 +81,7 @@ class LocalSlidingWindowTest {
         AtomicInteger admitted = new AtomicInteger();
 
         IntStream.range(0, 400).parallel().forEach(i -> {
-            if (limiter.tryAcquire(ctx(0), r).allowed()) {
+            if (limiter.tryAcquire(ctx(0), r).block().allowed()) {
                 admitted.incrementAndGet();
             }
         });

@@ -56,9 +56,9 @@ class RedisSubBucketWindowTest {
         RateLimitRule r = new RateLimitRule("instance", "a", "redis-sub-bucket", 5, 1_000, 0);
 
         for (int i = 0; i < 5; i++) {
-            assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed());
+            assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed());
         }
-        RateLimitDecision rejected = limiter.tryAcquire(new RateLimitContext(null, "a", 0), r);
+        RateLimitDecision rejected = limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block();
         assertFalse(rejected.allowed());
         assertTrue(rejected.retryAfter().toMillis() > 0);
     }
@@ -70,7 +70,7 @@ class RedisSubBucketWindowTest {
 
         int admitted = 0;
         for (int i = 0; i < 200; i++) {
-            if (limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed()) {
+            if (limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed()) {
                 admitted++;
             }
         }
@@ -85,7 +85,7 @@ class RedisSubBucketWindowTest {
         AtomicInteger admitted = new AtomicInteger();
 
         IntStream.range(0, 200).parallel().forEach(i -> {
-            if (limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed()) {
+            if (limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed()) {
                 admitted.incrementAndGet();
             }
         });
@@ -99,7 +99,7 @@ class RedisSubBucketWindowTest {
         RateLimitRule r = new RateLimitRule("instance", "a", "redis-sub-bucket", 10_000, 1_000, 0);
 
         for (int i = 0; i < 500; i++) {
-            limiter.tryAcquire(new RateLimitContext(null, "a", 0), r);
+            limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block();
         }
 
         Long keys = template.keys("rl:*").count().block();

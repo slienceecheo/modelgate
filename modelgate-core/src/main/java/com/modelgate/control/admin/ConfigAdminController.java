@@ -57,28 +57,36 @@ public class ConfigAdminController {
 
     @GetMapping("/admin/api/versions")
     public Mono<Void> versions(ServerHttpResponse response) {
-        List<ConfigVersionRepository.VersionRow> rows = repository.all();
-        int current = service.currentVersion();
+        return Mono.fromCallable(() -> {
+            List<ConfigVersionRepository.VersionRow> rows = repository.all();
+            int current = service.currentVersion();
 
-        ObjectNode root = mapper.createObjectNode();
-        ArrayNode array = root.putArray("versions");
-        for (ConfigVersionRepository.VersionRow row : rows) {
-            ObjectNode node = array.addObject();
-            node.put("version", row.version());
-            node.put("description", row.description());
-            node.put("createdBy", row.createdBy());
-            node.put("createdAt", row.createdAt() == null ? null : row.createdAt().toString());
-            node.put("current", row.version() == current);
-        }
-        return write(response, HttpStatus.OK, root);
+            ObjectNode root = mapper.createObjectNode();
+            ArrayNode array = root.putArray("versions");
+            for (ConfigVersionRepository.VersionRow row : rows) {
+                ObjectNode node = array.addObject();
+                node.put("version", row.version());
+                node.put("description", row.description());
+                node.put("createdBy", row.createdBy());
+                node.put("createdAt", row.createdAt() == null ? null : row.createdAt().toString());
+                node.put("current", row.version() == current);
+            }
+            return root;
+        })
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .flatMap(root -> write(response, HttpStatus.OK, root));
     }
 
     @GetMapping("/admin/api/applied-version")
     public Mono<Void> appliedVersion(ServerHttpResponse response) {
-        ObjectNode root = mapper.createObjectNode();
-        root.put("version", subscriber.appliedVersion());
-        root.put("latestInDatabase", service.currentVersion());
-        return write(response, HttpStatus.OK, root);
+        return Mono.fromCallable(() -> {
+            ObjectNode root = mapper.createObjectNode();
+            root.put("version", subscriber.appliedVersion());
+            root.put("latestInDatabase", service.currentVersion());
+            return root;
+        })
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .flatMap(root -> write(response, HttpStatus.OK, root));
     }
 
     /**
@@ -104,13 +112,17 @@ public class ConfigAdminController {
         ObjectNode payload = ((ObjectNode) root).deepCopy();
         payload.remove("description");
 
-        ConfigSnapshot snapshot = ConfigPayload.fromJson(mapper, payload.toString(), holder.current());
-        int version = service.publish(snapshot, description, createdBy(adminToken));
-        broadcaster.publish(version);
+        return Mono.fromCallable(() -> {
+            ConfigSnapshot snapshot = ConfigPayload.fromJson(mapper, payload.toString(), holder.current());
+            int version = service.publish(snapshot, description, createdBy(adminToken));
+            broadcaster.publish(version);
 
-        ObjectNode out = mapper.createObjectNode();
-        out.put("appliedVersion", version);
-        return write(response, HttpStatus.CREATED, out);
+            ObjectNode out = mapper.createObjectNode();
+            out.put("appliedVersion", version);
+            return out;
+        })
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .flatMap(out -> write(response, HttpStatus.CREATED, out));
     }
 
     @PostMapping("/admin/api/versions/{version}/rollback")
@@ -118,17 +130,31 @@ public class ConfigAdminController {
             @org.springframework.web.bind.annotation.RequestHeader(value = "X-Admin-Token",
                     required = false) String adminToken,
             ServerHttpResponse response) {
-        int applied;
-        try {
-            applied = service.rollbackTo(version, createdBy(adminToken));
-        } catch (IllegalArgumentException e) {
-            return error(response, HttpStatus.BAD_REQUEST, "unknown_version", e.getMessage());
-        }
-        broadcaster.publish(applied);
+        return Mono.fromCallable(() -> {
+            try {
+                int applied = service.rollbackTo(version, createdBy(adminToken));
+                broadcaster.publish(applied);
+                ObjectNode out = mapper.createObjectNode();
+                out.put("appliedVersion", applied);
+                return out;
+            } catch (IllegalArgumentException e) {
+                return errorBody("unknown_version", e.getMessage());
+            }
+        })
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .flatMap(out -> {
+                    boolean failed = out.has("error");
+                    return write(response, failed ? HttpStatus.BAD_REQUEST : HttpStatus.OK, out);
+                });
+    }
 
-        ObjectNode out = mapper.createObjectNode();
-        out.put("appliedVersion", applied);
-        return write(response, HttpStatus.OK, out);
+    private ObjectNode errorBody(String code, String message) {
+        ObjectNode root = mapper.createObjectNode();
+        ObjectNode error = root.putObject("error");
+        error.put("message", message == null ? "" : message);
+        error.put("type", "invalid_request_error");
+        error.put("code", code);
+        return root;
     }
 
     /** Stable, non-reversible identity for the audit trail; the token itself never reaches the database. */

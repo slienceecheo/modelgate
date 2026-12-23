@@ -59,11 +59,11 @@ class RedisZsetSlidingWindowTest {
         RedisZsetSlidingWindow limiter = new RedisZsetSlidingWindow(template, Duration.ofSeconds(2));
         RateLimitRule r = rule(3, 2_000);
 
-        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed());
-        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed());
-        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed());
+        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed());
+        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed());
+        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed());
 
-        RateLimitDecision rejected = limiter.tryAcquire(new RateLimitContext(null, "a", 0), r);
+        RateLimitDecision rejected = limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block();
         assertFalse(rejected.allowed());
         assertTrue(rejected.retryAfter().toMillis() > 0);
     }
@@ -73,13 +73,13 @@ class RedisZsetSlidingWindowTest {
         RedisZsetSlidingWindow limiter = new RedisZsetSlidingWindow(template, Duration.ofSeconds(2));
         RateLimitRule r = rule(2, 500);
 
-        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed());
-        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed());
-        assertFalse(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed());
+        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed());
+        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed());
+        assertFalse(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed());
 
         Thread.sleep(600);
 
-        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed());
+        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed());
     }
 
     @Test
@@ -89,7 +89,7 @@ class RedisZsetSlidingWindowTest {
         AtomicInteger admitted = new AtomicInteger();
 
         IntStream.range(0, 200).parallel().forEach(i -> {
-            if (limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed()) {
+            if (limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed()) {
                 admitted.incrementAndGet();
             }
         });
@@ -102,8 +102,8 @@ class RedisZsetSlidingWindowTest {
         RedisZsetSlidingWindow limiter = new RedisZsetSlidingWindow(template, Duration.ofSeconds(2));
         RateLimitRule r = rule(2, 5_000);
 
-        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).allowed());
-        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 9_999_999_999L), r).allowed());
-        assertFalse(limiter.tryAcquire(new RateLimitContext(null, "a", -5_000L), r).allowed());
+        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 0), r).block().allowed());
+        assertTrue(limiter.tryAcquire(new RateLimitContext(null, "a", 9_999_999_999L), r).block().allowed());
+        assertFalse(limiter.tryAcquire(new RateLimitContext(null, "a", -5_000L), r).block().allowed());
     }
 }

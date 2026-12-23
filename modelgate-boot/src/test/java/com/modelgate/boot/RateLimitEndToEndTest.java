@@ -61,6 +61,8 @@ class RateLimitEndToEndTest {
                 .exchange()
                 .expectStatus().isEqualTo(429)
                 .expectHeader().exists("Retry-After")
+                .expectHeader().valueEquals("X-RateLimit-Limit-Requests", "2")
+                .expectHeader().valueEquals("X-RateLimit-Remaining-Requests", "0")
                 .expectBody()
                 .jsonPath("$.error.code").isEqualTo("rate_limited");
     }

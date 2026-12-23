@@ -6,6 +6,7 @@ import com.modelgate.ratelimit.RateLimitRule;
 import com.modelgate.ratelimit.RateLimiter;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
+import reactor.core.publisher.Mono;
 
 import java.time.Duration;
 import java.util.List;
@@ -18,6 +19,9 @@ import java.util.UUID;
  * this request": a replica cannot pass on the strength of a count another replica is about to change. The
  * script reads Redis {@code TIME} (see {@link LuaScripts}), which is what makes the window the same on every
  * replica regardless of their own clocks.
+ *
+ * <p>Never blocks: the script runs over the reactive Redis template and the decision is mapped when the answer
+ * arrives.
  */
 public class RedisZsetSlidingWindow extends RedisRateLimiter implements RateLimiter {
 
@@ -34,18 +38,17 @@ public class RedisZsetSlidingWindow extends RedisRateLimiter implements RateLimi
     }
 
     @Override
-    public RateLimitDecision tryAcquire(RateLimitContext context, RateLimitRule rule) {
+    public Mono<RateLimitDecision> tryAcquire(RateLimitContext context, RateLimitRule rule) {
         String target = RateLimitRule.SCOPE_API_KEY.equals(rule.scope())
                 ? String.valueOf(context.apiKeyId())
                 : String.valueOf(context.instanceName());
         String key = RedisRateLimiter.key(rule.scope(), target);
 
-        Long result = eval(SCRIPT, List.of(key), List.of(
+        return eval(SCRIPT, List.of(key), List.of(
                 String.valueOf(rule.windowMs()),
                 String.valueOf(rule.limit()),
-                UUID.randomUUID().toString())).block();
-
-        return toDecision(result, rule);
+                UUID.randomUUID().toString()))
+                .map(result -> toDecision(result, rule));
     }
 
     static RateLimitDecision toDecision(Long result, RateLimitRule rule) {

@@ -143,7 +143,8 @@ public class ChatPipeline {
                     if (!decision.allowed()) {
                         recorder.release(instance.name());
                         return Mono.error(new RateLimitExceededException(
-                                decision.retryAfter(), instance.name()));
+                                decision.retryAfter(), instance.name(),
+                                decision.scope(), decision.limit()));
                     }
                     return Mono.just(decision);
                 });

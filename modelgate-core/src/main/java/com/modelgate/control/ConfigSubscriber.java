@@ -69,9 +69,17 @@ public class ConfigSubscriber implements SmartLifecycle {
         if (version <= appliedVersion) {
             return;
         }
-        ConfigSnapshot snapshot = service.loadLatest(holder);
-        appliedVersion = version;
-        LOG.info("applied config version {}: {}", version, snapshot.services().size() + " services");
+        try {
+            ConfigSnapshot snapshot = service.loadLatest(holder);
+            // Record what was actually loaded, not what the message claimed. A broadcast can name a version
+            // newer than the row it refers to (another replica's write, a manual publisher): believing the
+            // message would mark this replica as running a version it never read, and the reconciler would
+            // then skip the rows in between.
+            appliedVersion = service.currentVersion();
+            LOG.info("applied config version {}: {}", appliedVersion, snapshot.services().size() + " services");
+        } catch (RuntimeException e) {
+            LOG.warn("could not apply config version {}: {}", version, e.toString());
+        }
     }
 
     @Override
@@ -90,6 +98,7 @@ public class ConfigSubscriber implements SmartLifecycle {
             subscription = template.listenTo(org.springframework.data.redis.listener.ChannelTopic
                             .of(ConfigBroadcaster.CHANNEL))
                     .flatMap(message -> Mono.fromRunnable(() -> onMessage(message.getMessage())))
+                    .doOnError(error -> LOG.warn("config subscription failed: {}", error.toString()))
                     .subscribe();
         } catch (RuntimeException e) {
             LOG.warn("could not subscribe to config updates: {}", e.toString());

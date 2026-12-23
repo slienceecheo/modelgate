@@ -31,7 +31,12 @@ public class LocalSlidingWindow implements RateLimiter {
     }
 
     @Override
-    public RateLimitDecision tryAcquire(RateLimitContext context, RateLimitRule rule) {
+    public reactor.core.publisher.Mono<RateLimitDecision> tryAcquire(RateLimitContext context,
+            RateLimitRule rule) {
+        return reactor.core.publisher.Mono.fromCallable(() -> decide(context, rule));
+    }
+
+    private RateLimitDecision decide(RateLimitContext context, RateLimitRule rule) {
         String key = key(context, rule);
         Deque<Long> timestamps = admittedAt.computeIfAbsent(key, ignored -> new ArrayDeque<>());
 

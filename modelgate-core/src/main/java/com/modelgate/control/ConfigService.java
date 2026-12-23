@@ -1,8 +1,8 @@
 package com.modelgate.control;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 /**
  * Reads, writes and rolls back configuration versions.
@@ -10,9 +10,16 @@ import org.springframework.transaction.annotation.Transactional;
  * <p>Every write is a new row: {@link #rollbackTo} does not delete or rewrite anything, it reads an old
  * payload and appends it as the next version. The history stays intact, and "roll back the rollback" is just
  * another rollback.
+ *
+ * <p>Version numbers are allocated as {@code max + 1} and written as the primary key. Two concurrent writers
+ * can compute the same number, and the second {@code INSERT} loses with a unique violation — so every append
+ * retries on that violation, re-reading the maximum. The window is small and the retry is cheap; the
+ * alternative would be a lock held across an admin round trip.
  */
 @Service
 public class ConfigService {
+
+    private static final int MAX_APPEND_ATTEMPTS = 5;
 
     private final ConfigVersionRepository repository;
     private final ObjectMapper mapper;
@@ -41,30 +48,43 @@ public class ConfigService {
                 .orElseGet(holder::current);
     }
 
-    /** Write a new version. Callers broadcast the returned number after this returns. */
-    @Transactional
+    /**
+     * Write a new version. Callers broadcast the returned number after this returns.
+     *
+     * <p>Not {@code @Transactional}: the retry loop must see each attempt as its own auto-committed insert.
+     * Inside one transaction a unique violation marks the transaction rollback-only, so the retry would fail
+     * with a different error instead of re-reading the maximum.
+     */
     public int publish(ConfigSnapshot snapshot, String description, String createdBy) {
-        int version = repository.nextVersion();
-        repository.insert(version, ConfigPayload.toJson(mapper, snapshot), description, createdBy);
-        return version;
+        return append(ConfigPayload.toJson(mapper, snapshot), description, createdBy);
     }
 
     /**
      * Roll back to an old version by appending it as the newest. Unknown version numbers are rejected rather
      * than silently treating the request as a no-op.
      */
-    @Transactional
     public int rollbackTo(int version, String createdBy) {
         ConfigVersionRepository.VersionRow target = repository.byVersion(version)
                 .orElseThrow(() -> new IllegalArgumentException("config version not found: " + version));
+        return append(target.payload(), "rollback to version " + version, createdBy);
+    }
 
-        ConfigSnapshot asSnapshot = ConfigPayload.fromJson(mapper, target.payload(),
-                new ConfigSnapshot(null, null, null, null, null));
-        int newVersion = repository.nextVersion();
-        repository.insert(newVersion,
-                ConfigPayload.toJson(mapper, asSnapshot),
-                "rollback to version " + version,
-                createdBy);
-        return newVersion;
+    /**
+     * Append a row, retrying when a concurrent writer took the same version number. The retry re-reads the
+     * maximum, so it converges on the next free slot instead of failing the request.
+     */
+    private int append(String payload, String description, String createdBy) {
+        for (int attempt = 0; attempt < MAX_APPEND_ATTEMPTS; attempt++) {
+            int version = repository.nextVersion();
+            try {
+                repository.insert(version, payload, description, createdBy);
+                return version;
+            } catch (DataIntegrityViolationException conflict) {
+                if (attempt == MAX_APPEND_ATTEMPTS - 1) {
+                    throw conflict;
+                }
+            }
+        }
+        throw new IllegalStateException("could not append a config version after retries");
     }
 }

@@ -59,9 +59,18 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
 
         String message = mapping.status() >= 500 ? mapping.publicMessage() : throwable.getMessage();
         if (throwable instanceof RateLimitExceededException rateLimited) {
-            exchange.getResponse().getHeaders().set("Retry-After",
-                    String.valueOf(Math.max(1,
-                            (long) Math.ceil(rateLimited.retryAfter().toMillis() / 1000.0))));
+            long retrySeconds = Math.max(1,
+                    (long) Math.ceil(rateLimited.retryAfter().toMillis() / 1000.0));
+            exchange.getResponse().getHeaders().set("Retry-After", String.valueOf(retrySeconds));
+            if (rateLimited.limit() > 0) {
+                exchange.getResponse().getHeaders().set("X-RateLimit-Limit-Requests",
+                        String.valueOf(rateLimited.limit()));
+                exchange.getResponse().getHeaders().set("X-RateLimit-Remaining-Requests", "0");
+                exchange.getResponse().getHeaders().set("X-RateLimit-Reset-Requests",
+                        retrySeconds + "s");
+            }
+            // Do not echo the exception message: it names the instance, which is internal topology.
+            message = "rate limit exceeded";
         }
         byte[] body = ErrorBody.of(mapper, mapping.type(), mapping.code(), message)
                 .toString().getBytes(StandardCharsets.UTF_8);

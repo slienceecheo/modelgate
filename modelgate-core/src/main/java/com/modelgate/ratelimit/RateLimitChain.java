@@ -3,10 +3,8 @@ package com.modelgate.ratelimit;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
 
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Applies the rules that match one request, in a fixed order: api-key scoped first, then instance scoped.
@@ -18,11 +16,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * key. The plan's explicit trade-off is "no rollback": a rejected request may cost the caller quota. It errs
  * toward fewer requests reaching upstream, which is the direction a limiter is supposed to err.
  *
- * <p>Asynchronous because the Redis-backed limiters are: the chain returns a Mono and never blocks the caller's
- * thread. Each rule is evaluated on the bounded-elastic scheduler rather than the subscribing thread, because
- * the Redis limiters do a blocking round trip inside {@code tryAcquire}; running them inline would park a Netty
- * event loop for the duration of a network call. Local limiters pay one scheduler hop for that, which is a
- * cheap price for not having the alternative be a stalled event loop.
+ * <p>Asynchronous end to end: each limiter returns a Mono, so nothing here blocks — the Redis limiters resume
+ * on the answer from the script, and the local ones run inline inside {@code Mono.fromCallable}.
  */
 @Component
 public class RateLimitChain {
@@ -52,11 +47,11 @@ public class RateLimitChain {
         }
 
         RateLimitContext context = RateLimitContext.at(apiKeyId, instanceName, System.currentTimeMillis());
-        return evaluate(matching, context, 0, Long.MAX_VALUE, Duration.ZERO);
+        return evaluate(matching, context, 0, Long.MAX_VALUE);
     }
 
     private Mono<RateLimitDecision> evaluate(List<RateLimitRule> rules, RateLimitContext context,
-            int index, long tightestRemaining, Duration tightestRetryAfter) {
+            int index, long tightestRemaining) {
         if (index >= rules.size()) {
             return Mono.just(RateLimitDecision.allow(tightestRemaining));
         }
@@ -64,15 +59,15 @@ public class RateLimitChain {
         RateLimitRule rule = rules.get(index);
         RateLimiter limiter = registry.forRule(rule);
 
-        return Mono.fromCallable(() -> limiter.tryAcquire(context, rule))
-                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+        return limiter.tryAcquire(context, rule)
                 .flatMap(decision -> {
                     if (!decision.allowed()) {
                         // No rollback: everything already charged stays charged.
-                        return Mono.just(RateLimitDecision.reject(decision.retryAfter()));
+                        return Mono.just(RateLimitDecision.reject(
+                                decision.retryAfter(), rule.scope(), rule.limit()));
                     }
                     long remaining = Math.min(tightestRemaining, decision.remaining());
-                    return evaluate(rules, context, index + 1, remaining, tightestRetryAfter);
+                    return evaluate(rules, context, index + 1, remaining);
                 });
     }
 }
