@@ -4,9 +4,11 @@ A unified access gateway for large language models: one OpenAI-compatible endpoi
 upstream providers. Requests are routed to a configured endpoint, translated by a protocol adapter, and the
 response — streaming or not — comes back in the OpenAI wire format, so existing SDKs work unchanged.
 
-Current milestone: **M4, four protocols and observability.** One OpenAI-compatible endpoint in front of four
-upstream protocols (OpenAI, Anthropic, Gemini, Ollama), with per-call metrics, an async call history and token
-pricing. The admin console and the load test report follow.
+Current milestone: **M5, the console and the numbers.** One OpenAI-compatible endpoint in front of four
+upstream protocols (OpenAI, Anthropic, Gemini, Ollama), with per-call metrics and an async call history, a
+read-only/administrative HTTP API, and a Vue 3 console served from the jar at `/admin/index.html`. A load
+test report with measured gateway overhead and sustained streaming concurrency is under `docs/loadtest/`.
+`ARCHITECTURE.md` is the one-page map of the whole system.
 
 ## Rate limiting
 
@@ -72,8 +74,8 @@ instances, routes, rate limits, tunables), and rows are only ever appended.
 | POST | `/admin/api/versions/{v}/rollback` | Append version `v` as the newest. Broadcasts |
 | GET | `/admin/api/applied-version` | What this replica is running, plus what the database holds |
 
-`X-Admin-Token` guards `/admin/**` when `gateway.admin.token` is set. The audit trail records a hash of the
-token, never the token.
+`X-Admin-Token` guards `/admin/api/**` when `gateway.admin.token` is set (`/admin/index.html` is public so the
+console can load and ask for the token). The audit trail records a hash of the token, never the token.
 
 ## Protocols
 
@@ -99,12 +101,20 @@ appends `_seconds` to timers and `_total` to counters (`gateway.request.duration
 
 | Meter | Tags | Notes |
 | --- | --- | --- |
-| `gateway.request.duration` | `service`, `instance`, `adapter`, `stream`, `outcome` | `outcome` ∈ `success` / `failure` / `rejected` / `cancelled` |
+| `gateway.request.duration` | `service`, `instance`, `adapter`, `stream`, `outcome` | per-instance drilldown; `outcome` ∈ `success` / `failure` / `rejected` / `cancelled` |
+| `gateway.request.latency` | — | every request in one untagged timer, so its percentiles are the gateway-wide ones |
+| `gateway.requests` | `outcome` | one counter per outcome; totals are sums, and an outcome that never happened is simply absent |
 | `gateway.ttft` | `model` | streaming time to first token |
 | `gateway.tokens` | `model`, `type` | `type` ∈ `prompt` / `completion` |
 | `gateway.ratelimit.rejected` | `scope` | |
 | `gateway.client.disconnect` | — | |
 | `gateway.call_record.dropped` | — | a full call-record queue drops rather than blocks |
+
+**Why three request meters.** The tagged timer answers "which instance is slow" but cannot answer "how slow is
+the gateway": a percentile cannot be summed, and the median over per-tag timers is not the latency of the
+traffic — one slow failure timer beside a thousand fast success timers would win. `gateway.request.latency` is
+the untagged roll-up whose own percentiles are the real ones, and `gateway.requests` is the counter whose sums
+are the real totals.
 
 An instance that was never selected (a 503 or a 429) carries `instance=""` and `adapter=""`, not a null — the
 empty string is how "not applicable" is said, and Micrometer does not accept null.
@@ -147,8 +157,8 @@ model alias → service → candidate endpoints → filter → balance → send 
 ### Circuit breaker: rate, not streak
 
 The breaker trips on the failure **rate** over a sliding window, and only when the window holds at least
-`circuit-min-requests` requests. Ten thousand healthy calls followed by five failures is a 0.83% error rate,
-and the breaker stays closed; a breaker that counted consecutive failures would have tripped on 0.05%. That
+`circuit-min-requests` requests. Ten thousand healthy calls followed by five failures is a 0.05% error rate,
+and the breaker stays closed; a breaker that counted consecutive failures would have tripped on it. That
 distinction is the point of the design, not an implementation detail.
 
 `HALF_OPEN` admits exactly one probe. The permit is released by the probe's outcome, by an explicit release, or
@@ -274,6 +284,48 @@ curl http://127.0.0.1:8080/v1/models
 The three commands above assume the default profile on port `8080`. The smoke profile listens on `18080`
 instead — substitute the port when running it.
 
+## Console
+
+A Vue 3 + Vite + TypeScript SPA, built into `modelgate-boot/src/main/resources/static/admin`, so it ships in the
+jar and is served at `/admin/index.html` (`/admin` redirects there). The token is typed into the header of the
+page and held in `sessionStorage`; it is sent as `X-Admin-Token` on every `/admin/api` call. The page has to load
+before a token can be entered, so the token filter guards `/admin/api/**` only.
+
+```powershell
+cd console
+npm install
+npm run build      # writes the bundle into modelgate-boot's static/admin
+npm run dev        # port 5174, proxies /admin/api to 127.0.0.1:8080
+```
+
+Eight pages, each fed only by the API below — no hard-coded numbers:
+
+| Page | Shows |
+| --- | --- |
+| Overview | QPS, error rate, P50/P95/P99, active instances, open circuits, calls and cost; health pie and instances-per-service bar |
+| Services | Services with their protocol, balancer and instances; per-instance health and circuit state |
+| Routes | Every model alias → service mapping, priority, enabled |
+| Rate limits | Every rule: scope, target, algorithm, limit, window, warm-up |
+| Circuits & health | Per-instance breaker state, failure rate, window counts, opened-at; health |
+| API keys | Register (hashed on arrival, never stored raw), list, delete |
+| Call history | Paged `call_record` rows: status, tokens, cost, duration, TTFT, error code |
+| Usage & billing | Price table with upsert, config versions, applied vs latest, rollback |
+
+## Load test
+
+`scripts/loadtest/StubUpstream.java` (a 200-thread `com.sun.net.httpserver` with paced SSE frames) and
+`scripts/loadtest/LoadTest.java` (a single-file JDK 17 client, fixed-request and streaming modes) measure what the
+gateway costs. The measured numbers, the machine they were measured on, and the reproduction commands are in
+[`docs/loadtest/2026-12-24-loadtest.md`](docs/loadtest/2026-12-24-loadtest.md). Headline, on loopback:
+
+- non-streaming, 50 in flight: 1368 req/s direct vs 753 through the gateway; p50 +17 ms, p95 +134 ms
+- streaming, 50 concurrent: time to first token p50 +2 ms (1 → 3 ms), throughput within noise
+- sustained streaming concurrency (success ≥ 99%): **200 streams**; 400 drops to 4.7% errors with p50 at 613 ms
+- gateway working set ≈ 540–556 MB with default heap, moves ~15 MB under 200 concurrent requests
+
+The profile `loadtest` (`application-loadtest.yml`) raises the breaker thresholds so the measurement is of the
+gateway, not of the breaker tripping.
+
 ## Endpoints
 
 | Method | Path | Notes |
@@ -281,18 +333,41 @@ instead — substitute the port when running it.
 | POST | `/v1/chat/completions` | Streaming and non-streaming, OpenAI request and response shape |
 | GET | `/v1/models` | Every enabled route alias |
 | GET | `/actuator/prometheus` | Micrometer meters, Prometheus text format |
+| GET | `/admin/index.html` | The console bundle (public; `/admin` redirects here) |
+| GET | `/admin/api/overview` | Topology counts, open circuits, down instances, calls, cost, and the headline metrics: `requestCount`, `errorCount`, `errorRate`, `cancelledCount`, `qps`, `p50Ms`, `p95Ms`, `p99Ms` |
+| GET | `/admin/api/services` | Services with instances, health and circuit state |
+| GET | `/admin/api/routes` | Model alias → service, priority, enabled |
+| GET | `/admin/api/ratelimits` | Every rule |
+| GET | `/admin/api/circuits` | Per-instance breaker snapshot |
+| GET | `/admin/api/apikeys` | Registered keys (identity only, never the raw key) |
+| POST | `/admin/api/apikeys` | Register `{name, key}`; hashed to a 16-hex identity |
+| DELETE | `/admin/api/apikeys/{id}` | Remove a registration |
 | GET | `/admin/api/calls` | Call history, `offset`/`limit`; `{records, total, totalCost}` |
 | GET | `/admin/api/pricing` | Every price in the cache |
 | PUT | `/admin/api/pricing/{model}` | Upsert a price: `{inputPerMtok, outputPerMtok, currency}` |
+
+The overview's QPS / error rate / latency numbers come from the meters, not from `call_record`: a 429 or a 503
+never reaches an upstream and is never written to history, so a database aggregate would report a healthier
+error rate than the gateway served. `requestCount` / `errorCount` / `cancelledCount` are sums over
+`gateway.requests` (failures and rejections are errors; a client disconnect is reported on its own);
+`p50Ms` / `p95Ms` / `p99Ms` are the percentiles of `gateway.request.latency`; `qps` is the average over the
+process uptime, not an instantaneous rate.
+
+`/admin/api/overview` responds with `requestCount`, `errorCount`, `errorRate`, `cancelledCount`, `qps`,
+`p50Ms`, `p95Ms`, `p99Ms` alongside the topology counts and `appliedVersion` / `latestVersion` (the applied
+version and the newest row in the database — they differ when a replica has fallen behind).
 
 Errors use the OpenAI envelope: `{"error":{"message","type","code"}}`. Status codes: `400` invalid request,
 `404` unknown model, `429` rate limited (with `Retry-After` and `x-ratelimit-*`), `502` upstream failure,
 `503` no reachable endpoint.
 
-## What M4 does not do
+## What M5 does not do
 
-- No admin console (a Vue SPA is the next milestone).
+- No login page or user model: one shared token, held in `sessionStorage`. No RBAC.
+- No authentication on the data plane: keys can be registered, but no request is rejected for a missing or
+  unknown `X-Api-Key` yet.
 - No warm-up decorator: `warmupMs` is part of the schema but no algorithm reads it.
 - No fallback routing: the breaker refuses a request, it does not send it to another instance.
+- No `gateway.circuit_state` / `gateway_fallback` meters (see Observability).
 - No tools, multimodal content parts, `response_format`, or `n`. A content array is rejected with a clear
   message rather than silently flattened.

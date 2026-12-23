@@ -65,17 +65,20 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
             return Mono.empty();
         }
 
-        // "Nothing to route to" is a request outcome, not a call: it is counted in the request timer (as
-        // `rejected`, with the instance and adapter tags empty because there was no instance) and never
-        // written to call_record. `service` is empty too: NoAvailableInstanceException carries the alias,
-        // not the service, and inventing one would put a wrong label on a dashboard.
-        if (throwable instanceof NoAvailableInstanceException) {
+        // A failure that never reached an upstream is still a request the gateway served, and leaving it out of
+        // the totals makes the overview report a healthier error rate than reality. Only failures that provably
+        // happen *before* the pipeline records its own timer are counted here: the pipeline writes a failure
+        // timer in its `doFinally`, so recording an upstream 502 here too would count that request twice.
+        if (neverReachedThePipeline(throwable)) {
             metrics.recordRequest("", "", "", false, MetricsRecorder.Outcome.REJECTED,
                     since(exchange.getAttributes().get(RequestIdWebFilter.START_NANOS_ATTRIBUTE)));
         }
 
-        String message = mapping.status() >= 500 ? mapping.publicMessage() : throwable.getMessage();
-        if (throwable instanceof RateLimitExceededException rateLimited) {
+        // The exception carries the instance whose rule refused, not the service, and the request never arrived
+        // there; naming an instance it did not visit would misattribute the rejection on a dashboard.
+        boolean rateLimitedRefusal = throwable instanceof RateLimitExceededException;
+        if (rateLimitedRefusal) {
+            RateLimitExceededException rateLimited = (RateLimitExceededException) throwable;
             long retrySeconds = Math.max(1,
                     (long) Math.ceil(rateLimited.retryAfter().toMillis() / 1000.0));
             exchange.getResponse().getHeaders().set("Retry-After", String.valueOf(retrySeconds));
@@ -86,6 +89,10 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
                 exchange.getResponse().getHeaders().set("X-RateLimit-Reset-Requests",
                         retrySeconds + "s");
             }
+        }
+
+        String message = mapping.status() >= 500 ? mapping.publicMessage() : throwable.getMessage();
+        if (rateLimitedRefusal) {
             // Do not echo the exception message: it names the instance, which is internal topology.
             message = "rate limit exceeded";
         }
@@ -95,6 +102,18 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
         exchange.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
         DataBuffer buffer = exchange.getResponse().bufferFactory().wrap(body);
         return exchange.getResponse().writeWith(Mono.just(buffer));
+    }
+
+    /**
+     * True for failures that happen before the pipeline can write its own request timer.
+     *
+     * <p>That means everything except an upstream fault: a body that will not parse, an unknown model, a
+     * request with no instance to go to, a rate-limit refusal, or an exception from the routing and encoding
+     * steps. An {@link UpstreamException} is excluded on purpose — the pipeline's {@code doFinally} has already
+     * timed that request, and timing it again here would count it twice.
+     */
+    private static boolean neverReachedThePipeline(Throwable throwable) {
+        return !(throwable instanceof UpstreamException);
     }
 
     /** Nanoseconds elapsed since the filter recorded the request start; zero when the attribute is absent. */

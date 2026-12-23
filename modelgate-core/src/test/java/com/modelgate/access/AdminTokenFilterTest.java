@@ -91,4 +91,37 @@ class AdminTokenFilterTest {
 
         assertTrue(called.get());
     }
+
+    /**
+     * Spring strips matrix parameters per segment, so {@code /admin;x/api/overview} reaches the overview
+     * handler. A prefix test on the raw path would call that path unguarded and let it through; the filter has
+     * to use the same matcher the router does.
+     */
+    @Test
+    void aMatrixParameterDoesNotSneakPastTheGuard() {
+        AdminTokenFilter filter = new AdminTokenFilter("secret");
+        AtomicBoolean called = new AtomicBoolean();
+
+        filter.filter(exchange("/admin;x/api/overview", null),
+                ex -> {
+                    called.set(true);
+                    return Mono.empty();
+                }).block();
+
+        assertFalse(called.get(), "matrix-parameter path reached the handler that requires a token");
+    }
+
+    @Test
+    void theConsoleStaticFilesAreNotGuarded() {
+        AdminTokenFilter filter = new AdminTokenFilter("secret");
+        AtomicBoolean called = new AtomicBoolean();
+
+        filter.filter(exchange("/admin/index.html", null),
+                ex -> {
+                    called.set(true);
+                    return Mono.empty();
+                }).block();
+
+        assertTrue(called.get(), "the page has to load before a token can be typed into it");
+    }
 }
