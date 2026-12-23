@@ -9,18 +9,30 @@ server:
 gateway:
   bootstrap:
     services:
-      - name: fake
+      - name: local
         adapter-type: openai
+        load-balancer: swrr
         enabled: true
     instances:
-      - name: fake-1
-        service: fake
+      - name: dead
+        service: local
+        base-url: http://127.0.0.1:19998
+        model-name: llama3.1
+        weight: 1
+        enabled: true
+      - name: live
+        service: local
         base-url: http://127.0.0.1:19999
         model-name: llama3.1
         weight: 1
         enabled: true
     routes:
       - model-alias: llama3.1
-        service: fake
+        service: local
         priority: 1
         enabled: true
+    tunables:
+      circuit-window-ms: 60000
+      circuit-min-requests: 6
+      circuit-failure-rate: 0.5
+      circuit-open-ms: 60000

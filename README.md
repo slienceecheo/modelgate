@@ -4,15 +4,53 @@ A unified access gateway for large language models: one OpenAI-compatible endpoi
 upstream providers. Requests are routed to a configured endpoint, translated by a protocol adapter, and the
 response — streaming or not — comes back in the OpenAI wire format, so existing SDKs work unchanged.
 
-Current milestone: **M1, OpenAI-compatible passthrough.** Routing rules, rate limiting, circuit breaking, and
-the admin console follow.
+Current milestone: **M2, governance chain.** Requests are filtered by health and circuit state, then balanced
+across the survivors. Rate limiting, the control-plane persistence layer, and the admin console follow.
+
+## The governance chain
+
+```
+model alias → service → candidate endpoints → filter → balance → send → record
+```
+
+1. **Resolve.** A route maps a public alias onto one service; the service names the protocol and the balancing
+   policy; the instances behind it are the candidates.
+2. **Filter.** An instance is skipped when its health says `DOWN`. Circuit state is *not* filtered here, and that
+   is deliberate — see below.
+3. **Balance.** The configured policy picks one: `swrr` (smooth weighted round-robin, the default),
+   `least-in-flight`, or `rendezvous` (sticky by `X-Affinity-Key`).
+4. **Acquire.** The chosen instance's breaker is asked for a permit. This is the only call that migrates an
+   `OPEN` breaker whose timeout has elapsed into `HALF_OPEN`, and the only call that hands out the single probe
+   permit. If it refuses — another request already holds the probe — the instance is dropped and the policy
+   picks again.
+5. **Record.** The exchange's outcome feeds the breaker and the in-flight counter. A request that fails because
+   the *client* went away is not an upstream fault and is not counted.
+
+### Circuit breaker: rate, not streak
+
+The breaker trips on the failure **rate** over a sliding window, and only when the window holds at least
+`circuit-min-requests` requests. Ten thousand healthy calls followed by five failures is a 0.83% error rate,
+and the breaker stays closed; a breaker that counted consecutive failures would have tripped on 0.05%. That
+distinction is the point of the design, not an implementation detail.
+
+`HALF_OPEN` admits exactly one probe. The permit is released by the probe's outcome, by an explicit release, or
+by `circuit-probe-timeout-ms` elapsing — the last one matters because a probe stuck on a half-open TCP
+connection would otherwise stall the breaker forever.
+
+### Health is the probe's job
+
+A failed request does not mark an instance `DOWN`; it only feeds the breaker. Letting both react would remove
+the instance from the candidate list after a handful of failures — before the breaker could reach its own
+minimum volume — so the instance would be excluded by a mechanism the operator never configured, and the
+breaker would never trip. Active probing (`health-path`) answers "is this endpoint reachable"; a failed request
+answers "this call failed". An instance with no `health-path` is not probed at all.
 
 ## Modules
 
 | Module | Responsibility |
 | --- | --- |
 | `modelgate-spi` | The contracts: canonical chat models and the `ProtocolAdapter` interface. No framework. |
-| `modelgate-core` | Everything between the wire and the upstream: access layer, routing, pipeline, error handling. |
+| `modelgate-core` | Everything between the wire and the upstream: access layer, routing, circuit, health, balancing, pipeline, error handling. |
 | `modelgate-adapters` | Protocol implementations. New provider = new adapter here, core untouched. |
 | `modelgate-boot` | The Spring Boot application: configuration, wiring, end-to-end tests. |
 
@@ -40,6 +78,7 @@ gateway:
     services:
       - name: local
         adapter-type: openai
+        load-balancer: swrr
         enabled: true
     instances:
       - name: local-1
@@ -48,6 +87,7 @@ gateway:
         model-name: llama3.1
         weight: 1
         enabled: true
+        health-path: /health
         headers:
           Authorization: "Bearer not-needed-for-local"
     routes:
@@ -55,9 +95,21 @@ gateway:
         service: local
         priority: 1
         enabled: true
+    tunables:
+      circuit-window-ms: 10000
+      circuit-min-requests: 20
+      circuit-failure-rate: 0.5
+      circuit-open-ms: 30000
+      circuit-probe-timeout-ms: 2000
+      health-interval-ms: 5000
+      health-failure-threshold: 3
 ```
 
-`enabled` defaults to `true`, `weight` to `1`, `priority` to `0`, and `headers` to empty.
+Defaults: `enabled` `true`, `weight` `1`, `priority` `0`, `headers` empty, `load-balancer` `swrr`, `health-path`
+unset (no active probing). The `tunables` defaults are the values above.
+
+`X-Affinity-Key` on a request pins it to one endpoint under the `rendezvous` policy; without it that policy
+behaves like `swrr`.
 
 ## Running
 
@@ -108,10 +160,12 @@ instead — substitute the port when running it.
 Errors use the OpenAI envelope: `{"error":{"message","type","code"}}`. Status codes: `400` invalid request,
 `404` unknown model, `502` upstream failure, `503` no reachable endpoint.
 
-## What M1 does not do
+## What M2 does not do
 
 - One protocol (`openai`). Anthropic, Gemini, and Ollama adapters come next.
-- No rate limiting, circuit breaking, or load balancing: the first configured endpoint wins.
-- No persistence: the topology is whatever `gateway.bootstrap` says at startup.
+- No rate limiting yet: the circuit breaker is the only load shedder.
+- No persistence: the topology is whatever `gateway.bootstrap` says at startup. Circuit and health state live
+  in memory and reset on restart.
+- No admin console and no metrics endpoint.
 - No tools, multimodal content parts, `response_format`, or `n`. A content array is rejected with a clear
   message rather than silently flattened.
