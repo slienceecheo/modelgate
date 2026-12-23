@@ -1271,3 +1271,4 @@ git commit -m "docs: readme for milestone 1"
 - 与 spec 的一处小偏差：Spec 写「spi 仅依赖 jackson-annotations」，实际 `ProtocolAdapter` 用到 `Flux`，spi 另需 `reactor-core` 编译依赖。
 - 类型一致性：`CanonicalStreamChunk(id, model, role, delta, finishReason, usage)` 在 Task 2/6/7 一致；`InstanceView` 由 `RouteResolver` 从 `InstanceDef` 转出，Task 5 的 `encode` 用 `instance.modelName()` 作上游 model。
 - Review Focus 5 条各有测试落点（见上）。
+- 比例说明：本文 Tasks 1–10 的 API / 数据结构 / 测试名与断言是首建期契约（名字一旦写进代码就无法由实现者猜出），所以代码块偏多；Task 11–12 起回归到「签名 + 断言」粒度。W2–W5 的计划待 W1 完成后单独写。
