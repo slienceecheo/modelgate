@@ -51,6 +51,7 @@ class OpenAiSseBridgeTest {
                 .path("choices").get(0).path("finish_reason").asText());
         assertEquals(10, mapper.readTree(payload(frames.get(3))).path("usage").path("prompt_tokens").asInt());
         assertEquals(12, mapper.readTree(payload(frames.get(3))).path("usage").path("total_tokens").asInt());
+        assertTrue(mapper.readTree(payload(frames.get(3))).path("choices").isEmpty());
     }
 
     @Test
@@ -72,5 +73,32 @@ class OpenAiSseBridgeTest {
         StepVerifier.create(bridge.toFrames(upstream), 0).thenCancel().verify();
 
         assertTrue(cancelled.get());
+    }
+
+    @Test
+    void rendersBothChoiceAndUsageWhenAChunkCarriesBoth() throws Exception {
+        TokenUsage usage = new TokenUsage(10, 2);
+        Flux<CanonicalStreamChunk> chunks = Flux.just(
+                new CanonicalStreamChunk("c1", "m", null, "tail", "stop", usage));
+
+        List<String> frames = bridge.toFrames(chunks).collectList().block();
+
+        JsonNode first = mapper.readTree(payload(frames.get(0)));
+        assertEquals("stop", first.path("choices").get(0).path("finish_reason").asText());
+        assertEquals("tail", first.path("choices").get(0).path("delta").path("content").asText());
+        assertEquals(12, first.path("usage").path("total_tokens").asInt());
+    }
+
+    @Test
+    void everyFrameOfOneStreamSharesTheSameCreatedTimestamp() throws Exception {
+        Flux<CanonicalStreamChunk> chunks = Flux.just(
+                new CanonicalStreamChunk("c1", "m", "assistant", "", null, null),
+                new CanonicalStreamChunk("c1", "m", null, "hi", null, null));
+
+        List<String> frames = bridge.toFrames(chunks).collectList().block();
+
+        long first = mapper.readTree(payload(frames.get(0))).path("created").asLong();
+        long second = mapper.readTree(payload(frames.get(1))).path("created").asLong();
+        assertEquals(first, second);
     }
 }

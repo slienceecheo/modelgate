@@ -72,6 +72,32 @@ class OpenAiAdapterTest {
     }
 
     @Test
+    void encodeOmitsStreamOptionsWhenStreamingWithoutUsageRequested() throws Exception {
+        CanonicalChatRequest request = new CanonicalChatRequest("gpt-4o-mini",
+                List.of(new CanonicalChatRequest.Message("user", "hi")),
+                true, false, null, null, null, null);
+
+        UpstreamRequest up = adapter.encode(request, instance());
+
+        JsonNode body = mapper.readTree(up.jsonBody());
+        assertTrue(body.path("stream").asBoolean());
+        assertFalse(body.has("stream_options"));
+    }
+
+    @Test
+    void encodeOmitsStreamOptionsWhenUsageRequestedButNotStreaming() throws Exception {
+        CanonicalChatRequest request = new CanonicalChatRequest("gpt-4o-mini",
+                List.of(new CanonicalChatRequest.Message("user", "hi")),
+                false, true, null, null, null, null);
+
+        UpstreamRequest up = adapter.encode(request, instance());
+
+        JsonNode body = mapper.readTree(up.jsonBody());
+        assertFalse(body.path("stream").asBoolean());
+        assertFalse(body.has("stream_options"));
+    }
+
+    @Test
     void decodeParsesNonStreamResponse() {
         String jsonBody = "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"model\":\"gpt-4o-mini\","
                 + "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},"
@@ -110,6 +136,23 @@ class OpenAiAdapterTest {
                 .assertNext(c -> assertEquals("好", c.delta()))
                 .assertNext(c -> assertEquals("stop", c.finishReason()))
                 .assertNext(c -> assertEquals(new TokenUsage(10, 2), c.usage()))
+                .verifyComplete();
+    }
+
+    @Test
+    void decodeStreamSkipsEmptyPayloadsInsteadOfEndingTheStream() {
+        List<String> payloads = List.of(
+                "{\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,"
+                        + "\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}",
+                "",
+                "   ",
+                "{\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,"
+                        + "\"delta\":{\"content\":\"b\"},\"finish_reason\":null}]}",
+                "[DONE]");
+
+        StepVerifier.create(adapter.decodeStream(Flux.fromIterable(payloads)))
+                .assertNext(c -> assertEquals("a", c.delta()))
+                .assertNext(c -> assertEquals("b", c.delta()))
                 .verifyComplete();
     }
 }

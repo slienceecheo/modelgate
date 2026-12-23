@@ -4,6 +4,7 @@ import com.modelgate.spi.UpstreamRequest;
 import com.modelgate.spi.UpstreamResponse;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientRequestException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -43,5 +44,13 @@ public class UpstreamClient {
                             .flatMapMany(text -> Flux.error(
                                     new UpstreamException(response.statusCode().value(), text)));
                 });
+    }
+
+    /**
+     * A failure to exchange any HTTP at all: connection refused, DNS, TLS, timeout. Distinct from
+     * {@link UpstreamException}, which means the upstream answered.
+     */
+    public static boolean isTransportFailure(Throwable throwable) {
+        return throwable instanceof WebClientRequestException;
     }
 }

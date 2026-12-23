@@ -41,15 +41,21 @@ public class ChatPipeline {
                         if (response.status() < 200 || response.status() >= 300) {
                             return Mono.error(new UpstreamException(response.status(), response.body()));
                         }
-                        return Mono.just(attempt.adapter().decode(response));
-                    });
+                        return Mono.fromCallable(() -> attempt.adapter().decode(response))
+                                .onErrorMap(e -> !(e instanceof UpstreamException),
+                                        e -> new UpstreamException(502, "cannot decode upstream response", e));
+                    })
+                    .onErrorMap(UpstreamClient::isTransportFailure,
+                            e -> new UpstreamException(502, "upstream unreachable", e));
         });
     }
 
     public Flux<CanonicalStreamChunk> streamChunks(CanonicalChatRequest request) {
         return Flux.defer(() -> {
             Attempt attempt = prepare(request);
-            return attempt.adapter().decodeStream(upstream.postStream(attempt.wire()));
+            return attempt.adapter().decodeStream(upstream.postStream(attempt.wire()))
+                    .onErrorMap(UpstreamClient::isTransportFailure,
+                            e -> new UpstreamException(502, "upstream unreachable", e));
         });
     }
 

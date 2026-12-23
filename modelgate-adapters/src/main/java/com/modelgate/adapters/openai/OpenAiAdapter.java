@@ -93,8 +93,9 @@ public class OpenAiAdapter implements ProtocolAdapter {
     @Override
     public Flux<CanonicalStreamChunk> decodeStream(Flux<String> upstreamPayloads) {
         return upstreamPayloads
-                .concatMap(payload -> Flux.just(payload == null ? "" : payload.trim()))
-                .takeWhile(payload -> !payload.isEmpty() && !"[DONE]".equals(payload))
+                .map(payload -> payload == null ? "" : payload.trim())
+                .filter(payload -> !payload.isEmpty())
+                .takeWhile(payload -> !"[DONE]".equals(payload))
                 .flatMap(payload -> Flux.fromIterable(parsePayload(payload)));
     }
 

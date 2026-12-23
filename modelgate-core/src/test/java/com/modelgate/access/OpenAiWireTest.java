@@ -84,4 +84,15 @@ class OpenAiWireTest {
         assertEquals("stop", out.path("choices").get(0).path("finish_reason").asText());
         assertEquals(12, out.path("usage").path("total_tokens").asInt());
     }
+
+    @Test
+    void parsesStopAsArray() throws Exception {
+        JsonNode node = mapper.readTree(
+                "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                        + "\"stop\":[\"END\",\"STOP\"]}");
+
+        CanonicalChatRequest request = wire.parseRequest(node);
+
+        assertEquals(List.of("END", "STOP"), request.stop());
+    }
 }

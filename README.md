@@ -66,8 +66,10 @@ gateway:
 java -jar modelgate-boot\target\modelgate-boot-0.1.0-SNAPSHOT.jar
 ```
 
-`scripts\run-local-smoke.ps1` packages and starts the gateway against a throwaway upstream on port 19999
-(profile `smoke`, gateway on port 18080) if you want to see the two paths below without a real model.
+`scripts\run-local-smoke.ps1` starts a throwaway upstream on port 19999 (Python), packages the gateway, and
+runs it against that upstream with profile `smoke` on port 18080 — so the two paths below work with no model
+and no API key. Ctrl+C stops both.
+
 `-am` on `spring-boot:run` would also try to launch the parent POM, which has no main class; that is why the
 smoke script goes through the jar.
 

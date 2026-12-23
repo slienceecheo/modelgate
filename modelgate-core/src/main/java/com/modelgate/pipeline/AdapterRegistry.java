@@ -31,8 +31,4 @@ public class AdapterRegistry {
         }
         return adapter;
     }
-
-    public boolean supports(String type) {
-        return byType.containsKey(type);
-    }
 }

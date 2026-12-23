@@ -11,8 +11,10 @@ import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
@@ -21,6 +23,11 @@ import java.nio.charset.StandardCharsets;
 /**
  * The single place a failure becomes a response. Registered ahead of Boot's default handler so the OpenAI error
  * envelope wins even for failures raised inside the reactive pipeline.
+ *
+ * <p>Two rules keep this trustworthy. A framework exception arrives carrying its own status, and that status is
+ * the answer — a malformed body is the caller's 400, an unknown path is a 404, not a gateway fault. And a 5xx
+ * never echoes the exception message, because those messages carry upstream hostnames and configuration detail
+ * that belong in the log, not in a client's response.
  */
 @Component
 @Order(-2)
@@ -39,10 +46,18 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
         Mapping mapping = map(throwable);
 
         if (mapping.status() >= 500) {
-            LOG.warn("request failed: {} {}", mapping.code(), throwable.toString());
+            LOG.warn("request failed: {}", mapping.code(), throwable);
+        } else {
+            LOG.debug("request rejected: {} {}", mapping.code(), throwable.toString());
         }
 
-        byte[] body = ErrorBody.of(mapper, mapping.type(), mapping.code(), throwable.getMessage())
+        if (exchange.getResponse().isCommitted()) {
+            LOG.warn("response already committed, closing without an error body: {}", mapping.code());
+            return Mono.empty();
+        }
+
+        String message = mapping.status() >= 500 ? mapping.publicMessage() : throwable.getMessage();
+        byte[] body = ErrorBody.of(mapper, mapping.type(), mapping.code(), message)
                 .toString().getBytes(StandardCharsets.UTF_8);
         exchange.getResponse().setStatusCode(HttpStatus.valueOf(mapping.status()));
         exchange.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
@@ -52,20 +67,39 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
 
     private static Mapping map(Throwable throwable) {
         if (throwable instanceof InvalidRequestException) {
-            return new Mapping(400, "invalid_request_error", "invalid_request");
+            return new Mapping(400, "invalid_request_error", "invalid_request", null);
         }
         if (throwable instanceof ModelNotFoundException) {
-            return new Mapping(404, "invalid_request_error", "model_not_found");
+            return new Mapping(404, "invalid_request_error", "model_not_found", null);
         }
         if (throwable instanceof NoAvailableInstanceException) {
-            return new Mapping(503, "server_error", "no_available_instance");
+            return new Mapping(503, "server_error", "no_available_instance", "no available instance");
         }
         if (throwable instanceof UpstreamException) {
-            return new Mapping(502, "server_error", "upstream_error");
+            return new Mapping(502, "server_error", "upstream_error", "upstream request failed");
         }
-        return new Mapping(500, "server_error", "internal_error");
+        if (throwable instanceof ResponseStatusException statusException) {
+            return fromStatus(statusException.getStatusCode());
+        }
+        return new Mapping(500, "server_error", "internal_error", "internal error");
     }
 
-    private record Mapping(int status, String type, String code) {
+    /** Framework exceptions already know their status; map it onto an OpenAI code without inventing a 500. */
+    private static Mapping fromStatus(HttpStatusCode status) {
+        int code = status.value();
+        return switch (code) {
+            case 400, 422 -> new Mapping(400, "invalid_request_error", "invalid_request", null);
+            case 404 -> new Mapping(404, "invalid_request_error", "not_found", null);
+            case 405 -> new Mapping(405, "invalid_request_error", "method_not_allowed", null);
+            case 406 -> new Mapping(406, "invalid_request_error", "not_acceptable", null);
+            case 413 -> new Mapping(413, "invalid_request_error", "payload_too_large", null);
+            case 415 -> new Mapping(415, "invalid_request_error", "unsupported_media_type", null);
+            default -> code >= 500
+                    ? new Mapping(code, "server_error", "internal_error", "internal error")
+                    : new Mapping(code, "invalid_request_error", "invalid_request", null);
+        };
+    }
+
+    private record Mapping(int status, String type, String code, String publicMessage) {
     }
 }

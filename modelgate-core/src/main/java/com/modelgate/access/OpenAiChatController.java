@@ -1,7 +1,6 @@
 package com.modelgate.access;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.modelgate.pipeline.ChatPipeline;
 import com.modelgate.pipeline.OpenAiSseBridge;
 import com.modelgate.spi.CanonicalChatRequest;
@@ -18,15 +17,13 @@ import reactor.core.publisher.Mono;
 @RestController
 public class OpenAiChatController {
 
-    private final ObjectMapper mapper;
     private final OpenAiWire wire;
     private final ChatPipeline pipeline;
     private final OpenAiSseBridge bridge;
     private final ResponseWriter writer;
 
-    public OpenAiChatController(ObjectMapper mapper, OpenAiWire wire, ChatPipeline pipeline,
+    public OpenAiChatController(OpenAiWire wire, ChatPipeline pipeline,
             OpenAiSseBridge bridge, ResponseWriter writer) {
-        this.mapper = mapper;
         this.wire = wire;
         this.pipeline = pipeline;
         this.bridge = bridge;
@@ -35,15 +32,14 @@ public class OpenAiChatController {
 
     @PostMapping("/v1/chat/completions")
     public Mono<Void> chat(@RequestBody Mono<JsonNode> body, ServerHttpResponse response) {
-        return body.defaultIfEmpty(mapper.createObjectNode())
-                .flatMap(node -> {
-                    CanonicalChatRequest request = wire.parseRequest(node);
-                    if (!request.stream()) {
-                        return pipeline.complete(request)
-                                .map(wire::formatResponse)
-                                .flatMap(payload -> writer.json(response, 200, payload));
-                    }
-                    return writer.sse(response, bridge.toFrames(pipeline.streamChunks(request)));
-                });
+        return body.flatMap(node -> {
+            CanonicalChatRequest request = wire.parseRequest(node);
+            if (!request.stream()) {
+                return pipeline.complete(request)
+                        .map(wire::formatResponse)
+                        .flatMap(payload -> writer.json(response, 200, payload));
+            }
+            return writer.sse(response, bridge.toFrames(pipeline.streamChunks(request)));
+        });
     }
 }

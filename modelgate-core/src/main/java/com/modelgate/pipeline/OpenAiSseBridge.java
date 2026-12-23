@@ -29,14 +29,15 @@ public class OpenAiSseBridge {
     }
 
     public Flux<String> toFrames(Flux<CanonicalStreamChunk> chunks) {
-        return chunks.map(this::frame).concatWith(Flux.just(DONE_FRAME));
+        long created = Instant.now().getEpochSecond();
+        return chunks.map(chunk -> frame(chunk, created)).concatWith(Flux.just(DONE_FRAME));
     }
 
-    private String frame(CanonicalStreamChunk chunk) {
+    private String frame(CanonicalStreamChunk chunk, long created) {
         ObjectNode root = mapper.createObjectNode();
         root.put("id", chunk.id() == null ? "" : chunk.id());
         root.put("object", "chat.completion.chunk");
-        root.put("created", Instant.now().getEpochSecond());
+        root.put("created", created);
         root.put("model", chunk.model() == null ? "" : chunk.model());
 
         ArrayNode choices = root.putArray("choices");
@@ -46,7 +47,10 @@ public class OpenAiSseBridge {
             usage.put("prompt_tokens", tokens.promptTokens());
             usage.put("completion_tokens", tokens.completionTokens());
             usage.put("total_tokens", tokens.totalTokens());
-        } else {
+        }
+        // A choice and a usage report are independent: some servers attach usage to the chunk that also carries
+        // finish_reason, and dropping the choice there would lose the end of the message.
+        if (chunk.role() != null || chunk.delta() != null || chunk.finishReason() != null) {
             ObjectNode choice = choices.addObject();
             choice.put("index", 0);
             ObjectNode delta = choice.putObject("delta");
