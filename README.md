@@ -4,9 +4,11 @@ A unified access gateway for large language models: one OpenAI-compatible endpoi
 upstream providers. Requests are routed to a configured endpoint, translated by a protocol adapter, and the
 response — streaming or not — comes back in the OpenAI wire format, so existing SDKs work unchanged.
 
-Current milestone: **M4, four protocols and observability.** One OpenAI-compatible endpoint in front of four
-upstream protocols (OpenAI, Anthropic, Gemini, Ollama), with per-call metrics, an async call history and token
-pricing. The admin console and the load test report follow.
+Current milestone: **M5, the console and the numbers.** One OpenAI-compatible endpoint in front of four
+upstream protocols (OpenAI, Anthropic, Gemini, Ollama), with per-call metrics and an async call history, a
+read-only/administrative HTTP API, and a Vue 3 console served from the jar at `/admin/index.html`. A load
+test report with measured gateway overhead and sustained streaming concurrency is under `docs/loadtest/`.
+`ARCHITECTURE.md` is the one-page map of the whole system.
 
 ## Rate limiting
 
@@ -72,8 +74,8 @@ instances, routes, rate limits, tunables), and rows are only ever appended.
 | POST | `/admin/api/versions/{v}/rollback` | Append version `v` as the newest. Broadcasts |
 | GET | `/admin/api/applied-version` | What this replica is running, plus what the database holds |
 
-`X-Admin-Token` guards `/admin/**` when `gateway.admin.token` is set. The audit trail records a hash of the
-token, never the token.
+`X-Admin-Token` guards `/admin/api/**` when `gateway.admin.token` is set (`/admin/index.html` is public so the
+console can load and ask for the token). The audit trail records a hash of the token, never the token.
 
 ## Protocols
 
@@ -274,6 +276,48 @@ curl http://127.0.0.1:8080/v1/models
 The three commands above assume the default profile on port `8080`. The smoke profile listens on `18080`
 instead — substitute the port when running it.
 
+## Console
+
+A Vue 3 + Vite + TypeScript SPA, built into `modelgate-boot/src/main/resources/static/admin`, so it ships in the
+jar and is served at `/admin/index.html` (`/admin` redirects there). The token is typed into the header of the
+page and held in `sessionStorage`; it is sent as `X-Admin-Token` on every `/admin/api` call. The page has to load
+before a token can be entered, so the token filter guards `/admin/api/**` only.
+
+```powershell
+cd console
+npm install
+npm run build      # writes the bundle into modelgate-boot's static/admin
+npm run dev        # port 5174, proxies /admin/api to 127.0.0.1:8080
+```
+
+Eight pages, each fed only by the API below — no hard-coded numbers:
+
+| Page | Shows |
+| --- | --- |
+| Overview | QPS, error rate, P50/P95/P99, active instances, open circuits, calls and cost; health pie and instances-per-service bar |
+| Services | Services with their protocol, balancer and instances; per-instance health and circuit state |
+| Routes | Every model alias → service mapping, priority, enabled |
+| Rate limits | Every rule: scope, target, algorithm, limit, window, warm-up |
+| Circuits & health | Per-instance breaker state, failure rate, window counts, opened-at; health |
+| API keys | Register (hashed on arrival, never stored raw), list, delete |
+| Call history | Paged `call_record` rows: status, tokens, cost, duration, TTFT, error code |
+| Usage & billing | Price table with upsert, config versions, applied vs latest, rollback |
+
+## Load test
+
+`scripts/loadtest/StubUpstream.java` (a 200-thread `com.sun.net.httpserver` with paced SSE frames) and
+`scripts/loadtest/LoadTest.java` (a single-file JDK 17 client, fixed-request and streaming modes) measure what the
+gateway costs. The measured numbers, the machine they were measured on, and the reproduction commands are in
+[`docs/loadtest/2026-12-24-loadtest.md`](docs/loadtest/2026-12-24-loadtest.md). Headline, on loopback:
+
+- non-streaming, 50 in flight: 1602 req/s direct vs 725 through the gateway; p50 +16 ms, p95 +65 ms
+- streaming, 50 concurrent: time to first token p50 +2 ms (2 → 4 ms), throughput within noise
+- sustained streaming concurrency (success ≥ 99%): **100 streams**; 200 reaches 1.17% errors, 400 fails 17%
+- gateway working set ≈ 686–766 MB with default heap, moves ~10 MB under 200 concurrent requests
+
+The profile `loadtest` (`application-loadtest.yml`) raises the breaker thresholds so the measurement is of the
+gateway, not of the breaker tripping.
+
 ## Endpoints
 
 | Method | Path | Notes |
@@ -281,18 +325,35 @@ instead — substitute the port when running it.
 | POST | `/v1/chat/completions` | Streaming and non-streaming, OpenAI request and response shape |
 | GET | `/v1/models` | Every enabled route alias |
 | GET | `/actuator/prometheus` | Micrometer meters, Prometheus text format |
+| GET | `/admin/index.html` | The console bundle (public; `/admin` redirects here) |
+| GET | `/admin/api/overview` | Topology counts, open circuits, down instances, calls, cost, and the headline metrics: `requestCount`, `errorCount`, `errorRate`, `qps`, `p50Ms`, `p95Ms`, `p99Ms` |
+| GET | `/admin/api/services` | Services with instances, health and circuit state |
+| GET | `/admin/api/routes` | Model alias → service, priority, enabled |
+| GET | `/admin/api/ratelimits` | Every rule |
+| GET | `/admin/api/circuits` | Per-instance breaker snapshot |
+| GET | `/admin/api/apikeys` | Registered keys (identity only, never the raw key) |
+| POST | `/admin/api/apikeys` | Register `{name, key}`; hashed to a 16-hex identity |
+| DELETE | `/admin/api/apikeys/{id}` | Remove a registration |
 | GET | `/admin/api/calls` | Call history, `offset`/`limit`; `{records, total, totalCost}` |
 | GET | `/admin/api/pricing` | Every price in the cache |
 | PUT | `/admin/api/pricing/{model}` | Upsert a price: `{inputPerMtok, outputPerMtok, currency}` |
+
+The overview's QPS / error rate / latency numbers come from the `gateway.request.duration` timers, not from
+`call_record`: a 429 or a 503 never reaches an upstream and is never written to history, so a database aggregate
+would report a healthier error rate than the gateway served. `qps` is the average over the process uptime;
+percentiles are the median across per-instance timers.
 
 Errors use the OpenAI envelope: `{"error":{"message","type","code"}}`. Status codes: `400` invalid request,
 `404` unknown model, `429` rate limited (with `Retry-After` and `x-ratelimit-*`), `502` upstream failure,
 `503` no reachable endpoint.
 
-## What M4 does not do
+## What M5 does not do
 
-- No admin console (a Vue SPA is the next milestone).
+- No login page or user model: one shared token, held in `sessionStorage`. No RBAC.
+- No authentication on the data plane: keys can be registered, but no request is rejected for a missing or
+  unknown `X-Api-Key` yet.
 - No warm-up decorator: `warmupMs` is part of the schema but no algorithm reads it.
 - No fallback routing: the breaker refuses a request, it does not send it to another instance.
+- No `gateway.circuit_state` / `gateway_fallback` meters (see Observability).
 - No tools, multimodal content parts, `response_format`, or `n`. A content array is rejected with a clear
   message rather than silently flattened.

@@ -1,6 +1,9 @@
 package com.modelgate.boot;
 
+import com.modelgate.control.ConfigService;
+import com.modelgate.control.SnapshotHolder;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -12,6 +15,12 @@ class AdminStateApiTest {
 
     @LocalServerPort
     int port;
+
+    @Autowired
+    ConfigService configService;
+
+    @Autowired
+    SnapshotHolder holder;
 
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) {
@@ -61,6 +70,21 @@ class AdminStateApiTest {
                 .jsonPath("$.p50Ms").isNumber()
                 .jsonPath("$.p95Ms").isNumber()
                 .jsonPath("$.p99Ms").isNumber();
+    }
+
+    /**
+     * {@code latestVersion} must be the newest row in the database, not a copy of {@code appliedVersion}: the
+     * whole point of putting both on the page is to show a replica that has fallen behind.
+     */
+    @Test
+    void overviewReportsTheDatabaseVersionSeparatelyFromTheAppliedOne() {
+        int published = configService.publish(holder.current(), "from the test", "test");
+
+        client().get().uri("/admin/api/overview")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.latestVersion").isEqualTo(published);
     }
 
     @Test

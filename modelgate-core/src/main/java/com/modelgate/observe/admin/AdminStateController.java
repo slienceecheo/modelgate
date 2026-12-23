@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.modelgate.circuit.CircuitBreakerRegistry;
 import com.modelgate.circuit.CircuitSnapshot;
 import com.modelgate.control.ConfigSnapshot;
+import com.modelgate.control.ConfigService;
 import com.modelgate.control.ConfigSubscriber;
 import com.modelgate.control.SnapshotHolder;
 import com.modelgate.health.HealthRegistry;
@@ -48,18 +49,20 @@ public class AdminStateController {
     private final CallRecordRepository calls;
     private final PricingService pricing;
     private final ConfigSubscriber subscriber;
+    private final ConfigService configService;
     private final MeterRegistry meters;
     private final ObjectMapper mapper;
 
     public AdminStateController(SnapshotHolder holder, HealthRegistry health, CircuitBreakerRegistry circuits,
             CallRecordRepository calls, PricingService pricing, ConfigSubscriber subscriber,
-            MeterRegistry meters, ObjectMapper mapper) {
+            ConfigService configService, MeterRegistry meters, ObjectMapper mapper) {
         this.holder = holder;
         this.health = health;
         this.circuits = circuits;
         this.calls = calls;
         this.pricing = pricing;
         this.subscriber = subscriber;
+        this.configService = configService;
         this.meters = meters;
         this.mapper = mapper;
     }
@@ -88,7 +91,7 @@ public class AdminStateController {
             root.put("calls", calls.count());
             root.put("totalCost", calls.totalCost().toPlainString());
             root.put("appliedVersion", subscriber.appliedVersion());
-            root.put("latestVersion", snapshot.services().isEmpty() ? 0 : subscriber.appliedVersion());
+            root.put("latestVersion", configService.currentVersion());
 
             RequestStats stats = requestStats();
             root.put("requestCount", stats.count());
