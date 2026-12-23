@@ -318,10 +318,10 @@ Eight pages, each fed only by the API below — no hard-coded numbers:
 gateway costs. The measured numbers, the machine they were measured on, and the reproduction commands are in
 [`docs/loadtest/2026-12-24-loadtest.md`](docs/loadtest/2026-12-24-loadtest.md). Headline, on loopback:
 
-- non-streaming, 50 in flight: 1602 req/s direct vs 725 through the gateway; p50 +16 ms, p95 +65 ms
-- streaming, 50 concurrent: time to first token p50 +2 ms (2 → 4 ms), throughput within noise
-- sustained streaming concurrency (success ≥ 99%): **100 streams**; 200 reaches 1.17% errors, 400 fails 17%
-- gateway working set ≈ 686–766 MB with default heap, moves ~10 MB under 200 concurrent requests
+- non-streaming, 50 in flight: 1368 req/s direct vs 753 through the gateway; p50 +17 ms, p95 +134 ms
+- streaming, 50 concurrent: time to first token p50 +2 ms (1 → 3 ms), throughput within noise
+- sustained streaming concurrency (success ≥ 99%): **200 streams**; 400 drops to 4.7% errors with p50 at 613 ms
+- gateway working set ≈ 540–556 MB with default heap, moves ~15 MB under 200 concurrent requests
 
 The profile `loadtest` (`application-loadtest.yml`) raises the breaker thresholds so the measurement is of the
 gateway, not of the breaker tripping.
