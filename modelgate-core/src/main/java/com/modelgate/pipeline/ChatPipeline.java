@@ -17,11 +17,12 @@ import reactor.core.publisher.SignalType;
 /**
  * The request path between the wire format and the upstream.
  *
- * <p>Routing, filtering, endorsement and encoding all happen inside a supplier so every subscriber gets its own
+ * <p>Routing, filtering, selection and encoding all happen inside a supplier so every subscriber gets its own
  * attempt; a request is never encoded once and replayed. Selecting an instance also acquires its circuit
  * permit, which is why the outcome of the exchange must be reported back: see {@link OutcomeRecorder}. A probe
  * permit in particular has to be settled either by an outcome or by {@code release}, or that instance's
- * breaker stays half-open until the probe times out.
+ * breaker stays half-open until the probe times out — including when the request dies before it is sent at
+ * all, which is what the {@code try} around {@code attemptFor} in both entry points is for.
  */
 @Component
 public class ChatPipeline {
@@ -47,7 +48,16 @@ public class ChatPipeline {
         return Mono.defer(() -> {
             Selection selection = selector.select(resolver.resolve(request.model()), affinityKey);
             InstanceView instance = selection.instance();
-            Attempt attempt = attemptFor(request, selection);
+
+            Attempt attempt;
+            try {
+                attempt = attemptFor(request, selection);
+            } catch (RuntimeException error) {
+                // The permit was taken but no request was ever sent: hand it back so the instance is not
+                // locked out of its half-open probe until the probe timeout.
+                recorder.release(instance.name());
+                return Mono.error(error);
+            }
 
             recorder.enter(instance.name());
             long start = System.nanoTime();
@@ -77,7 +87,14 @@ public class ChatPipeline {
         return Flux.defer(() -> {
             Selection selection = selector.select(resolver.resolve(request.model()), affinityKey);
             InstanceView instance = selection.instance();
-            Attempt attempt = attemptFor(request, selection);
+
+            Attempt attempt;
+            try {
+                attempt = attemptFor(request, selection);
+            } catch (RuntimeException error) {
+                recorder.release(instance.name());
+                return Flux.error(error);
+            }
 
             recorder.enter(instance.name());
             long start = System.nanoTime();

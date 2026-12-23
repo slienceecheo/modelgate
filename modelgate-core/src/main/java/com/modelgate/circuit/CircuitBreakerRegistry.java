@@ -1,7 +1,6 @@
 package com.modelgate.circuit;
 
 import com.modelgate.control.ConfigSnapshot;
-import org.springframework.stereotype.Component;
 
 import java.util.Collection;
 import java.util.Map;
@@ -16,13 +15,20 @@ import java.util.function.LongSupplier;
  * already had. Rebuilding an existing breaker would zero its failure window — a configuration refresh would
  * silently forget that an upstream had been failing.
  */
-@Component
 public class CircuitBreakerRegistry {
 
-    private final ConfigSnapshot.Tunables tunables;
+    private final java.util.function.Supplier<ConfigSnapshot.Tunables> tunables;
     private final Map<String, CircuitBreaker> breakers = new ConcurrentHashMap<>();
 
     public CircuitBreakerRegistry(ConfigSnapshot.Tunables tunables) {
+        this(() -> tunables);
+    }
+
+    /**
+     * @param tunables read on each breaker creation, so a breaker added after a configuration change is built
+     *                 from the tunables in force at that moment rather than the ones the process started with
+     */
+    public CircuitBreakerRegistry(java.util.function.Supplier<ConfigSnapshot.Tunables> tunables) {
         this.tunables = tunables;
     }
 
@@ -48,14 +54,15 @@ public class CircuitBreakerRegistry {
     }
 
     private CircuitBreaker newBreaker(String name) {
+        ConfigSnapshot.Tunables current = tunables.get();
         return new StaticCircuitBreaker(
                 name,
-                tunables.circuitWindowMs(),
+                current.circuitWindowMs(),
                 10,
-                tunables.circuitMinRequests(),
-                tunables.circuitFailureRate(),
-                tunables.circuitOpenMs(),
-                tunables.circuitProbeTimeoutMs(),
+                current.circuitMinRequests(),
+                current.circuitFailureRate(),
+                current.circuitOpenMs(),
+                current.circuitProbeTimeoutMs(),
                 System::currentTimeMillis);
     }
 }

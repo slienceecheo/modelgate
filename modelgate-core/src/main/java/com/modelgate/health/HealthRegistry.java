@@ -1,21 +1,21 @@
 package com.modelgate.health;
 
 import com.modelgate.control.ConfigSnapshot;
-import org.springframework.stereotype.Component;
 
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Which instances are currently believed reachable. Two sources feed it: passive observations (a request
- * succeeding or failing) and active probes. A probe verdict is authoritative — it sets the state outright —
- * while passive failures have to accumulate to {@code healthFailureThreshold} before the instance is marked
- * down, so one unlucky request does not remove a healthy endpoint.
+ * Which instances are currently believed reachable.
+ *
+ * <p>Health is the active probe's answer. A failed request feeds the circuit breaker and does not mark the
+ * instance down — a passive counter would remove the endpoint from the candidate list after a few failures,
+ * before the breaker could reach its own minimum volume, so the breaker would never trip. The passive
+ * threshold ({@code healthFailureThreshold}) and {@link #recordFailure} remain in the public API because the
+ * configuration schema carries the field; nothing in the request path calls them.
  */
-@Component
 public class HealthRegistry {
 
     private final int failureThreshold;
@@ -35,6 +35,10 @@ public class HealthRegistry {
         return of(instanceName) != InstanceHealth.DOWN;
     }
 
+    /**
+     * Passive failure signal. Not called by the request path (see the class Javadoc); kept for the configured
+     * passive threshold and for callers that want to feed an external reachability check in.
+     */
     public void recordFailure(String instanceName) {
         Entry entry = entries.computeIfAbsent(instanceName, name -> new Entry());
         int consecutive = entry.consecutiveFailures.incrementAndGet();
@@ -70,6 +74,7 @@ public class HealthRegistry {
 
     private static final class Entry {
         private volatile InstanceHealth state = InstanceHealth.UNKNOWN;
-        private final AtomicInteger consecutiveFailures = new AtomicInteger();
+        private final java.util.concurrent.atomic.AtomicInteger consecutiveFailures =
+                new java.util.concurrent.atomic.AtomicInteger();
     }
 }

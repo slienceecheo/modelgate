@@ -19,6 +19,12 @@ import java.util.concurrent.CancellationException;
  * so a whitelist of "known transport errors" would silently drop it and a stream failure would never reach the
  * breaker. Everything counts except the cases where the upstream is demonstrably not at fault: the client went
  * away, or this gateway rejected the request itself.
+ *
+ * <p>A failed request feeds the breaker and nothing else. Health is deliberately not touched here: a passive
+ * counter would mark the instance DOWN after a handful of failures and remove it from the candidate list
+ * before the breaker could collect enough requests to reach its own minimum volume — the breaker would never
+ * trip, and the instance would be excluded by a mechanism nobody configured. "Is this endpoint reachable" is
+ * the active probe's question; "did this call fail" is the breaker's.
  */
 @Component
 public class OutcomeRecorder {
@@ -42,12 +48,6 @@ public class OutcomeRecorder {
         if (!isUpstreamFault(cause)) {
             return;
         }
-        // Only the breaker reacts to a failed request. Health is deliberately left alone: its passive counter
-        // would otherwise mark the instance DOWN after a handful of failures and remove it from the candidate
-        // list before the breaker ever collects enough requests to reach its own minimum volume — the breaker
-        // would then never trip, and the instance would be excluded by a different mechanism than the one the
-        // operator configured. Health answers "is this endpoint reachable", and that is what the active probe
-        // is for.
         circuits.forInstance(instanceName).onFailure(cause);
     }
 

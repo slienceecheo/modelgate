@@ -96,6 +96,8 @@ gateway:
         priority: 1
         enabled: true
     tunables:
+      first-token-timeout-ms: 30000
+      idle-timeout-ms: 60000
       circuit-window-ms: 10000
       circuit-min-requests: 20
       circuit-failure-rate: 0.5
@@ -103,10 +105,14 @@ gateway:
       circuit-probe-timeout-ms: 2000
       health-interval-ms: 5000
       health-failure-threshold: 3
+      retry-max-attempts: 2
 ```
 
 Defaults: `enabled` `true`, `weight` `1`, `priority` `0`, `headers` empty, `load-balancer` `swrr`, `health-path`
-unset (no active probing). The `tunables` defaults are the values above.
+unset (no active probing). The `tunables` defaults are the values above. `first-token-timeout-ms` and
+`idle-timeout-ms` are the streaming budgets the pipeline will honour once the streaming timeouts land;
+`retry-max-attempts` is reserved for the same step. `health-failure-threshold` is part of the schema but has no
+effect today — health is decided by the active probe (see below).
 
 `X-Affinity-Key` on a request pins it to one endpoint under the `rendezvous` policy; without it that policy
 behaves like `swrr`.

@@ -18,16 +18,16 @@ import java.util.Optional;
 /**
  * Turns a routing plan into one endpoint that is actually allowed to take a request.
  *
- * <p>Two steps, in this order. First filter: an instance whose health says DOWN, or whose breaker is OPEN, is
- * not a candidate. Then pick among the survivors with the configured balancing policy — and ask the chosen
- * breaker for a permit via {@link CircuitBreaker#tryAcquire()}. That last call is not a formality: it is the
- * only call that migrates an OPEN breaker whose timeout has elapsed into HALF_OPEN, and the only call that
- * hands out the single probe permit. A data plane that only read {@code snapshot()} would leave an OPEN
- * instance open forever.
+ * <p>Two steps, in this order. First filter on health: an instance whose health says DOWN is not a candidate.
+ * Circuit state is deliberately <em>not</em> filtered here — asking the breaker whether it will take a request
+ * is what {@link CircuitBreaker#tryAcquire()} does, and it is also the only call that migrates an OPEN breaker
+ * whose timeout has elapsed into HALF_OPEN. Filtering on {@code snapshot().state()} would exclude precisely
+ * that expired breaker forever, because reading the snapshot never migrates. Second, pick among the survivors
+ * with the configured balancing policy and ask the chosen breaker for a permit. If it refuses (another request
+ * already holds the probe), drop that instance and let the policy pick again.
  *
  * <p>{@code tryAcquire()} is called on the winner rather than on every candidate on purpose: a half-open
- * candidate that is never actually used must not hold the one probe permit. If the winner refuses the permit
- * (another request already took the probe), it is dropped from the list and the policy picks again.
+ * candidate that is never actually used must not hold the one probe permit.
  */
 @Component
 public class CandidateSelector {
