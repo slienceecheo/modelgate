@@ -11,8 +11,13 @@ import java.time.Duration;
 
 /**
  * The shared upstream HTTP client. Connection and response timeouts are set here because a hung upstream
- * otherwise holds a request and its connection open forever; the per-request first-token and idle budgets that
- * live in {@code Tunables} are applied by the streaming pipeline, not here.
+ * otherwise holds a request and its connection open forever.
+ *
+ * <p>The per-request budgets in {@code Tunables} — {@code firstTokenTimeoutMs}, {@code idleTimeoutMs} — are
+ * <em>not</em> applied here or anywhere yet: only the client-wide connect and whole-response timeouts below are
+ * enforced, and they cover the non-streaming path. A streaming request whose upstream stops sending frames is
+ * cut off by the response timeout only if it never sent a first byte; once the stream is open there is no idle
+ * budget. That gap is listed in {@code docs/next-steps.md}.
  */
 @Configuration
 public class HttpClientConfiguration {
