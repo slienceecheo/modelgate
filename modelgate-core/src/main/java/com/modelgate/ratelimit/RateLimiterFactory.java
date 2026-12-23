@@ -29,6 +29,7 @@ public class RateLimiterFactory {
     private final ReactiveStringRedisTemplate template;
     private final RateLimiterProperties properties;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public RateLimiterFactory(ObjectProvider<ReactiveStringRedisTemplate> template,
             RateLimiterProperties properties) {
         this(template.getIfAvailable(), properties);
