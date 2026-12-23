@@ -73,6 +73,13 @@ public class PricingService {
         return Optional.ofNullable(prices.get(model));
     }
 
+    /** Every price currently in the cache, sorted by model name. */
+    public java.util.List<ModelPrice> all() {
+        return prices.values().stream()
+                .sorted(java.util.Comparator.comparing(ModelPrice::model))
+                .toList();
+    }
+
     /** The cost of a call at the cached price, to six decimal places. Zero for an unpriced model. */
     public BigDecimal cost(String model, TokenUsage usage) {
         ModelPrice price = prices.get(model);
