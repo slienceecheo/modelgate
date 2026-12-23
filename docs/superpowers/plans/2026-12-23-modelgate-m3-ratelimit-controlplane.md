@@ -21,6 +21,16 @@
 - `api_key` 表不进版本、不可回滚
 - 不复制参考实现的类名 / 注释 / issue 编号
 - 每个 Task 结束提交一次
+- **Lua 返回值的三个区间不可重叠**：`>=0` 放行（剩余额度）、`<=-2` 拒绝（`retryAfter = -v - 1` ms）、`-1` **只由 Java 侧** 在 Redis 故障时产生 → 放行。拒绝一律 `-(wait+1)`，`wait>=1`，所以拒绝永远 `<=-2`
+- **`RateLimiter` 契约为 `Mono<RateLimitDecision> tryAcquire(...)`**（spec §5.4 写的是同步；Redis 版同步实现会阻塞 EventLoop，所以改异步，本地算法用 `Mono.fromCallable` 包装）
+- **限流在 `select` 之后执行**，拒绝时**必须先 `recorder.release(instance.name())`** 再抛 —— `select` 已经拿走了熔断许可（可能是半开探针位）
+- **API key 标识** = 请求头 `X-Api-Key` 的 SHA-256 前 16 位十六进制（不把原始密钥当 key 名）；没有该头时 `api_key` 维度规则整条跳过
+- **规则的 target 匹配**：`instance` 维度按 `实例名` 或 `"*"`；`api_key` 维度按 `key 标识` 或 `"*"`；Redis key 用**解析后的实际目标**（`rl:{scope}:{actual}`），不是 `target` 字面量
+- **`config_version` 为空时**：启动直接用 `gateway.bootstrap` 的快照，**不写第 1 条记录**；`currentVersion()==0`、`appliedVersion()==0`、`GET /versions` 返回空数组
+- **启动时 `ConfigService.loadLatest` 的接线**：`ConfigSubscriber` 的 `start()`（`SmartLifecycle`）里做一次「先 loadLatest，再把 appliedVersion 设为当前最大版本，然后订阅」；`ConfigReconciler` 与 `ConfigSubscriber` 共用同一个 `appliedVersion`（存在 Subscriber 里）
+- **管理端写接口**：`POST /admin/api/versions`，body 是完整的 payload JSON + 可选的 `description`；`createdBy` 取 `X-Admin-Token` 的哈希前 8 位（没有 token 时写 `"anonymous"`）。**发布后必须调 `ConfigBroadcaster.publish(newVersion)`**；`rollback` 同理
+- **Redis 是否可用的判据**：`ObjectProvider<ReactiveStringRedisTemplate>.getIfAvailable()` 在引入了 redis starter 后**总是不为 null**（Spring Boot 自动配置无条件提供 bean，哪怕没有 Redis 服务器）。所以「没有 Redis」不能用 bean 缺失来判断 —— 用一个显式开关 `gateway.redis.enabled`（默认 `true`），为 `false` 时工厂不走 Redis 分支、Subscriber 不订阅、Broadcaster 不 publish。**运行期 Redis 抖动由 fail-open 兜底**（不降级、不替换算法）
+- **预热装饰器（`warmupMs`）本阶段不做**：`warmupMs` 字段留在规则里但**没有算法读它**；README 的「五种算法」改写为「五种算法（不含预热；`warmupMs` 预留）」。避免一个没人读的字段被当成已实现
 
 ## Review Focus
 
@@ -417,13 +427,18 @@ git commit -m "feat(ratelimit): token bucket and leaky bucket"
     return limit - count - 1
   end
   local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
-  local wait = 0
+  local wait = 1
   if oldest[2] then
     wait = math.max(1, tonumber(oldest[2]) + window - now)
   end
-  return -wait
+  return -(wait + 1)
   ```
-  返回语义：`>= 0` 放行（值为剩余额度）；`< 0` 拒绝（绝对值为建议重试毫秒数）；`-1` 且仅在 Redis 故障时由 Java 侧产生 → 放行。
+  **返回语义（三条，互不重叠，这一点必须写死在 Java 侧）**：
+  - `>= 0` → 放行，值为剩余额度
+  - `<= -2` → 拒绝，`retryAfter = (-v - 1)` 毫秒
+  - `-1` → **只由 Java 侧产生**（`eval` 的 `onErrorReturn(-1L)`），表示 Redis 故障 → 放行（fail-open）
+
+  原先的写法是 `return -wait`、`wait = math.max(1, ...)`，而 `-1` 又被留着当「Redis 故障」的哨兵 —— 一次本该等 1ms 的拒绝会正好算出 `-1`，被 Java 侧误判成故障**放行**。把拒绝改成 `-(wait+1)` 后它恒 `<= -2`，与故障哨兵再不相交。
 
 - [ ] **Step 1: 写测试（Testcontainers，Docker 已起）**
 
@@ -603,8 +618,9 @@ git commit -m "feat(ratelimit): redis zset sliding window with server-side time"
     redis.call('PEXPIRE', key, window * 2)
     return limit - total - 1
   end
-  return -math.max(1, bucket)
+  return -(math.max(1, bucket) + 1)
   ```
+  **返回语义与 Task 4 相同**：`>= 0` 放行（剩余额度）；`<= -2` 拒绝，`retryAfter = (-v - 1)`；`-1` 仅由 Java 侧在 Redis 故障时产生 → 放行。**不要写 `return -bucket`** —— 1ms 的桶会是 `-1`，与故障哨兵撞车。
 - 内存：每 key 常数个计数器（`buckets` 个，默认 10），而不是每请求一个 ZSet member
 
 - [ ] **Step 1: 写测试**
@@ -754,10 +770,12 @@ git commit -m "feat(ratelimit): redis sub-bucket window with bounded memory"
 **Interfaces:**
 - Produces:
   - `@Component final class RateLimiterFactory`
-    - 构造 `(ObjectProvider<ReactiveStringRedisTemplate>, ConfigSnapshot.Tunables)`——Redis 模板可为 null（无 Redis 的 dev）
-    - `RateLimiter create(String algorithm)`：`sliding-window`/`token-bucket`/`leaky-bucket` → 本地；`redis-sliding-window`/`redis-sub-bucket` → Redis 版；**Redis 模板缺失时把两个 Redis 算法降级为 `LocalSlidingWindow` 并打一条 WARN**
+    - 构造 `(ObjectProvider<ReactiveStringRedisTemplate>, RateLimiterProperties)`，其中 `RateLimiterProperties` 是一个 `@ConfigurationProperties("gateway.redis")` 的 record：`boolean enabled`（默认 `true`）+ `long timeoutMs`（默认 500）+ `int buckets`（默认 10）
+    - `RateLimiter create(String algorithm)`：`sliding-window`/`token-bucket`/`leaky-bucket` → 本地；`redis-sliding-window`/`redis-sub-bucket` → Redis 版；**`gateway.redis.enabled=false` 或模板缺失时，把两个 Redis 算法替换为 `LocalSlidingWindow` 并打一条 WARN**
     - `boolean redisAvailable()`
+    - **不要**用「模板为 null」判断 Redis 是否可用 —— Spring Boot 在引入 starter 后总会给一个 bean，哪怕没有服务器在听。可用性的判据是 `gateway.redis.enabled`（见 Global Constraints）
   - `@Component final class RateLimiterRegistry`：`RateLimiter forRule(RateLimitRule rule)`（按 algorithm 缓存，`ConcurrentHashMap`）
+  - 测试构造需要能注入「无 redis」的情形：加一个包级可见的测试专用构造 `RateLimiterFactory(ObjectProvider<...>, RateLimiterProperties, ReactiveStringRedisTemplate explicitTemplate)`，测试直接传 `null`
 
 - [ ] **Step 1: 写测试**
 
@@ -772,7 +790,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class RateLimiterFactoryTest {
 
     private static RateLimiterFactory localOnly() {
-        return new RateLimiterFactory(null, ConfigSnapshot.Tunables.defaults());
+        return new RateLimiterFactory(null, RateLimiterProperties.disabled());
     }
 
     @Test
@@ -815,7 +833,7 @@ Expected: 编译失败
 
 - [ ] **Step 3: 实现**
 
-`RateLimiterFactory` 的 Redis 分支：`ObjectProvider.getIfAvailable()` 为 null → 返回 `new LocalSlidingWindow()` 并 `LOG.warn`。
+`RateLimiterFactory` 的 Redis 分支：`!properties.enabled()` 或 `template == null` → 返回 `new LocalSlidingWindow()` 并 `LOG.warn`。`RateLimiterProperties` 是 `@ConfigurationProperties("gateway.redis")` 的 record：`boolean enabled`、`long timeoutMs`、`int buckets`，并提供 `disabled()` / `defaults()` 静态工厂（测试用）。
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -840,17 +858,18 @@ git commit -m "feat(ratelimit): limiter factory with redis-to-local degradation"
 **Interfaces:**
 - Consumes: `RateLimiterRegistry`、`RateLimitRule`、`RateLimitContext`
 - Produces: `@Component final class RateLimitChain`
-  - `RateLimitDecision check(List<RateLimitRule> rules, String apiKeyId, String instanceName)`
+  - `Mono<RateLimitDecision> check(List<RateLimitRule> rules, String apiKeyId, String instanceName)`（**异步**，见 Task 14 的契约调整）
   - 顺序：list 里按 `scope` 先 `api_key` 后 `instance`（同一 scope 按配置顺序）
   - 任一拒绝 → 立刻返回拒绝，**不回滚先前已扣的计数**
   - 全部通过 → 返回放行，`remaining` 取**最紧**（最小）的那条
+  - 规则匹配：`instance` 维度看 `target.equals(instanceName) || target.equals("*")`；`api_key` 维度看 `target.equals(apiKeyId) || target.equals("*")`（`apiKeyId` 为 null 时整个 `api_key` 维度**跳过**）
+  - 实际用于计数的 target：`instance` 维度用 `instanceName`、`api_key` 维度用 `apiKeyId`；`"*"` 只用于匹配，不进入 Redis key
 
 - [ ] **Step 1: 写测试**
 
 ```java
 package com.modelgate.ratelimit;
 
-import com.modelgate.control.ConfigSnapshot;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -861,7 +880,7 @@ class RateLimitChainTest {
 
     private static RateLimitChain chain() {
         return new RateLimitChain(new RateLimiterRegistry(
-                new RateLimiterFactory(null, ConfigSnapshot.Tunables.defaults())));
+                new RateLimiterFactory(null, RateLimiterProperties.disabled())));
     }
 
     private static RateLimitRule apiKeyRule(long limit) {
@@ -874,7 +893,7 @@ class RateLimitChainTest {
 
     @Test
     void noRulesMeansAllowed() {
-        assertTrue(chain().check(List.of(), "k", "a").allowed());
+        assertTrue(chain().check(List.of(), "k", "a").block().allowed());
     }
 
     @Test
@@ -883,9 +902,9 @@ class RateLimitChainTest {
         List<RateLimitRule> rules = List.of(instanceRule("a", 1), apiKeyRule(100));
 
         // The instance rule is listed first but must run second, so this call passes both.
-        assertTrue(chain.check(rules, "k", "a").allowed());
+        assertTrue(chain.check(rules, "k", "a").block().allowed());
         // The instance rule is exhausted now, the api key is not.
-        RateLimitDecision second = chain.check(rules, "k", "a");
+        RateLimitDecision second = chain.check(rules, "k", "a").block();
         assertFalse(second.allowed());
     }
 
@@ -894,19 +913,19 @@ class RateLimitChainTest {
         RateLimitChain chain = chain();
         List<RateLimitRule> rules = List.of(apiKeyRule(2), instanceRule("a", 1));
 
-        assertTrue(chain.check(rules, "k", "a").allowed());
-        assertFalse(chain.check(rules, "k", "a").allowed());
+        assertTrue(chain.check(rules, "k", "a").block().allowed());
+        assertFalse(chain.check(rules, "k", "a").block().allowed());
 
         // The api key was charged twice even though the second call was rejected downstream; that is the
         // documented trade-off, and it means the next call is rejected by the api key rule now.
-        assertFalse(chain.check(List.of(apiKeyRule(2)), "k", "a").allowed());
+        assertFalse(chain.check(List.of(apiKeyRule(2)), "k", "a").block().allowed());
     }
 
     @Test
     void remainingReportsTheTightestRule() {
         RateLimitChain chain = chain();
         RateLimitDecision decision = chain.check(
-                List.of(apiKeyRule(100), instanceRule("a", 3)), "k", "a");
+                List.of(apiKeyRule(100), instanceRule("a", 3)), "k", "a").block();
 
         assertTrue(decision.allowed());
         assertEquals(2, decision.remaining(), "the instance rule has 2 left, the api key 99");
@@ -917,9 +936,9 @@ class RateLimitChainTest {
         RateLimitChain chain = chain();
         List<RateLimitRule> rules = List.of(instanceRule("a", 1));
 
-        assertTrue(chain.check(rules, "k", "a").allowed());
-        assertFalse(chain.check(rules, "k", "a").allowed());
-        assertTrue(chain.check(rules, "k", "b").allowed());
+        assertTrue(chain.check(rules, "k", "a").block().allowed());
+        assertFalse(chain.check(rules, "k", "a").block().allowed());
+        assertTrue(chain.check(rules, "k", "b").block().allowed());
     }
 }
 ```
@@ -961,8 +980,9 @@ git commit -m "feat(ratelimit): chain with api-key-before-instance and no rollba
 ```java
 package com.modelgate.ratelimit;
 
-import com.modelgate.control.ConfigSnapshot;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 
 import java.util.List;
 
@@ -974,31 +994,17 @@ class RateLimitFailOpenTest {
     void chainAllowsWhenRedisIsUnreachable() {
         // Point a reactive template at a port where nothing listens: every eval fails, and the chain must
         // fail open rather than turn a rate-limit dependency outage into a site-wide 429.
-        org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory factory =
-                new org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory("127.0.0.1", 1);
+        LettuceConnectionFactory factory = new LettuceConnectionFactory("127.0.0.1", 1);
         factory.afterPropertiesSet();
         try {
-            org.springframework.data.redis.core.ReactiveStringRedisTemplate template =
-                    new org.springframework.data.redis.core.ReactiveStringRedisTemplate(factory);
-            RateLimiterFactory limiterFactory = new RateLimiterFactory(
-                    new org.springframework.beans.factory.support.DefaultListableBeanFactory() {
-                        @Override
-                        public <T> T getBean(Class<T> type) {
-                            return type.cast(template);
-                        }
-                    } instanceof org.springframework.beans.factory.ObjectProvider<?> provider
-                            ? null : null,
-                    ConfigSnapshot.Tunables.defaults());
-            // The provider plumbing is awkward to fake here; construct the chain from a registry whose
-            // factory is given the template directly.
-            RateLimitChain chain = new RateLimitChain(
-                    new RateLimiterRegistry(RateLimiterFactory.withRedis(template,
-                            ConfigSnapshot.Tunables.defaults())));
+            ReactiveStringRedisTemplate template = new ReactiveStringRedisTemplate(factory);
+            RateLimiterFactory limiterFactory = RateLimiterFactory.forTest(template, true);
+            RateLimitChain chain = new RateLimitChain(new RateLimiterRegistry(limiterFactory));
 
             RateLimitRule rule = new RateLimitRule("instance", "a", "redis-sliding-window", 1, 1_000, 0);
 
-            assertTrue(chain.check(List.of(rule), "k", "a").allowed());
-            assertTrue(chain.check(List.of(rule), "k", "a").allowed(),
+            assertTrue(chain.check(List.of(rule), "k", "a").block().allowed());
+            assertTrue(chain.check(List.of(rule), "k", "a").block().allowed(),
                     "with Redis down every call is allowed, not rejected");
         } finally {
             factory.destroy();
@@ -1010,11 +1016,13 @@ class RateLimitFailOpenTest {
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `.\scripts\mvn.ps1 -pl modelgate-core -am test`
-Expected: 编译失败（`RateLimiterFactory.withRedis` 不存在）
+Expected: 编译失败（`RateLimiterFactory.forTest` 不存在）
 
 - [ ] **Step 3: 实现**
 
-给 `RateLimiterFactory` 加静态工厂 `withRedis(ReactiveStringRedisTemplate, Tunables)`，供测试与非 Spring 场景使用；`RedisRateLimiter.eval` 的 `-1` 语义在子类里映射为 `allow(rule.limit())`。
+给 `RateLimiterFactory` 加一个包级可见的测试专用构造（或在测试里直接 `new RateLimiterFactory(null, props, template)`，见 Task 6）；`RedisRateLimiter.eval` 的 `-1` 语义在子类里映射为 `allow(rule.limit())`。
+
+> **注意**：`RateLimitChain.check(...)` 返回 `Mono<RateLimitDecision>`（见 Task 14），所以这里的断言是 `.block().allowed()` —— `.block()` 只出现在测试里。
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -1251,7 +1259,7 @@ git commit -m "feat(control): config_version table, flyway migration and reposit
 **Interfaces:**
 - Consumes: `ConfigVersionRepository`、`ConfigPayload`、`SnapshotHolder`
 - Produces: `@Service final class ConfigService`
-  - `ConfigSnapshot loadLatest(SnapshotHolder bootstrapFallback)`：读最大版本 → parse → 替换 holder → 返回
+  - `ConfigSnapshot loadLatest(SnapshotHolder bootstrapFallback)`：读最大版本 → parse → 替换 holder → 返回；**表空时不写表、不改 holder，返回 `holder.current()`**（调用方用 `currentVersion()` 判断版本号）
   - `int publish(ConfigSnapshot snapshot, String description, String createdBy)`：事务内 `insert(nextVersion, payload)`，返回新版本号
   - `int rollbackTo(int version, String createdBy)`：读旧 payload → 以新版本号追加（**不删历史**）
   - `int currentVersion()`
@@ -1375,9 +1383,12 @@ git commit -m "feat(control): config service with append-only rollback"
 
 **Interfaces:**
 - Produces:
-  - `@Component final class ConfigBroadcaster(ReactiveStringRedisTemplate)`：`void publish(int version)` → `PUBLISH gateway:config {version}`（无 Redis 时静默跳过）
+  - `@Component final class ConfigBroadcaster(ReactiveStringRedisTemplate)`：`void publish(int version)` → `PUBLISH gateway:config {version}`（`gateway.redis.enabled=false` 时静默跳过）
   - `@Component final class ConfigSubscriber implements SmartLifecycle`：接收消息 → 比 `appliedVersion` → 大则 `ConfigService.loadLatest(holder)`、更新 `appliedVersion`；暴露 `int appliedVersion()`
   - `@Component final class ConfigReconciler implements SmartLifecycle`：每 `reconcileInterval`（默认 5s）比对 `service.currentVersion()` 与 `appliedVersion`，不一致则重载
+  - **启动接线（`start()` 里按此顺序）**：① `ConfigService.loadLatest(holder)`（表空则什么都不改、返回 0）；② `appliedVersion = service.currentVersion()`；③ 订阅 `gateway:config`。这样 `appliedVersion` 一上来就等于库里的最大版本，重复广播同一版本会被 `>` 比较挡掉，启动后第一次对账也不会误判成「落后」。
+  - **`appliedVersion` 只存一份**（在 `ConfigSubscriber` 里）；`ConfigReconciler` 通过它读写，不再自己维护一份
+  - **`loadLatest` 的行为**：`config_version` 为空时返回 `holder.current()`（bootstrap），**不写表**；有记录时解析最大版本 payload 并 `holder.replace(...)`
 
 - [ ] **Step 1: 写测试**
 
@@ -1519,9 +1530,11 @@ git commit -m "feat(control): publish/subscribe sync with a periodic reconciler"
     ```
   - `@RestController ConfigAdminController`（`/admin/api`）：
     - `GET /versions` → `[{version, description, createdBy, createdAt, current}]`
-    - `POST /versions/{v}/rollback` → `{appliedVersion}`
-    - `GET /applied-version` → `{version}`（生效回执）
+    - `POST /versions` → body = 完整 payload JSON（可带 `description` 字段，其余字段视为 payload）；**`createdBy` 取 `X-Admin-Token` 的 SHA-256 前 8 位，没 token 写 `"anonymous"`**；返回 `{appliedVersion}`；**发布后必须调 `ConfigBroadcaster.publish(newVersion)`**
+    - `POST /versions/{v}/rollback` → `{appliedVersion}`；**同样要 `ConfigBroadcaster.publish`**
+    - `GET /applied-version` → `{version}`（生效回执，来自 `ConfigSubscriber.appliedVersion()`）
   - 鉴权：`X-Admin-Token` 与 `gateway.admin.token` 比对（Task 14 接；本 Task 先不加，只做端到端读）
+  - **`config_version` 表为空时**：`GET /versions` 返回空数组，`GET /applied-version` 返回 0；**启动时不往表里写任何记录**（bootstrap 快照直接生效）
 
 - [ ] **Step 1: 写测试**
 
@@ -1615,9 +1628,11 @@ git commit -m "feat(admin): config version endpoints and api_key table"
 
 **Interfaces:**
 - Produces:
-  - `ChatPipeline` 在选点之后、发请求之前调用 `RateLimitChain.check(rules, apiKeyId, instanceName)`；拒绝 → 抛 `RateLimitExceededException(retryAfter, tightestRule)`
-  - `GatewayErrorHandler` 新增映射：`RateLimitExceededException` → 429，`Retry-After` 头，body `{"error":{"code":"rate_limited"}}`
-  - `AdminTokenFilter`：`/admin/**` 且 `gateway.admin.token` 已配置时校验 `X-Admin-Token`，不匹配 401
+  - `RateLimitExceededException extends RuntimeException`：携带 `Duration retryAfter` 与触发拒绝的那条规则的 `scope`
+  - `RateLimitChain` 改为返回 `Mono<RateLimitDecision>`；本地算法用 `Mono.fromCallable` 包装，Redis 算法原生产出 `Mono`（**禁止在 EventLoop 上 `.block()`**）
+  - `ChatPipeline` 在 `select` 之后（此时实例名已知）调 `RateLimitChain.check(...)`；**拒绝时必须 `recorder.release(instance.name())` 再抛 `RateLimitExceededException`** —— 顺序是：`select` 已经拿到了熔断许可（可能是半开探针位），限流拒绝发生在拿到许可之后；不 release 就会把那个实例的探针位挂到 `circuitProbeTimeoutMs` 超时为止
+  - `GatewayErrorHandler` 新增映射：`RateLimitExceededException` → 429，`Retry-After` 头（秒，向上取整，至少 1），body `{"error":{"code":"rate_limited","type":"rate_limit_error"}}`
+  - `AdminTokenFilter`：`/admin/**` 且 `gateway.admin.token` 已配置时校验 `X-Admin-Token`，不匹配 401；token 未配置时不拦（dev）
 
 - [ ] **Step 1: 写测试**
 
@@ -1696,9 +1711,29 @@ Expected: 第三次返回 200 而不是 429
 
 - [ ] **Step 3: 实现**
 
-`RateLimitChain.check` 是同步的（本地算法全在内存；Redis 算法内部会 `.block()` 吗？**不允许**）。因此把 Redis 算法改成在 `boundedElastic` 上执行，或者让 `RateLimitChain` 返回 `Mono<RateLimitDecision>`。**本 Task 采用后者**：`RateLimitChain.check(...)` 返回 `Mono<RateLimitDecision>`，`RedisRateLimiter.tryAcquire` 用 `.block(timeout)` 是禁止的 → 改为 `RedisRateLimiter` 暴露 `Mono<RateLimitDecision> tryAcquireAsync(...)`，同步接口 `tryAcquire` 仅用于本地算法。
+`RateLimitChain.check` 改为返回 `Mono<RateLimitDecision>`：本地算法全在内存、用 `Mono.fromCallable` 包起来；Redis 算法原生产出 `Mono`。**绝不允许在 EventLoop 上 `.block()`**。
 
-> **这是一处对 spec §5.4 的调整**：契约原本是同步 `tryAcquire`。Redis 版无法同步实现（会阻塞 EventLoop），所以契约改成 `Mono<RateLimitDecision>`。本地算法用 `Mono.fromCallable` 包装。
+> **这是一处对 spec §5.4 的调整**：契约原本是同步 `tryAcquire`。Redis 版若同步实现必然阻塞 EventLoop，所以契约改成 `Mono<RateLimitDecision>`。
+
+`ChatPipeline` 的接线位置（`select` 之后、编码与发请求之前）：
+
+```java
+Selection selection = selector.select(resolver.resolve(request.model()), affinityKey);
+InstanceView instance = selection.instance();
+return rateLimitChain.check(rulesFor(instance.name()), apiKeyId, instance.name())
+        .flatMap(decision -> {
+            if (!decision.allowed()) {
+                // select() 已经拿走了熔断许可（可能是半开探针位）；限流拒绝把这单挡在上游之前，
+                // 那枚许可必须还回去，否则该实例的探针位会被占到这个超时为止。
+                recorder.release(instance.name());
+                return Mono.error(new RateLimitExceededException(
+                        decision.retryAfter(), decision.tightestScope()));
+            }
+            // …原有 attemptFor / enter / post / doFinally 逻辑不变…
+        });
+```
+
+`GatewayErrorHandler` 的 429 映射：`HTTP 429`、`Retry-After`（秒，`Math.max(1, ceil(retryAfter.toMillis()/1000))`）、`x-ratelimit-*` 头（`limit`/`remaining`/`reset` 各一条，取自最紧的规则）。
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -1746,6 +1781,20 @@ git commit -m "docs: describe rate limiting and the control plane"
 ## Self-Review Notes
 
 - 覆盖：spec §2 目标 3（五种限流）与目标 7（控制面版本化/广播/对账）全部落地；§5.5 第 1、2 条在 Task 4/5 有专门测试。
-- 与 spec 的一处调整：`RateLimiter` 契约从同步 `tryAcquire` 改为 `Mono<RateLimitDecision>`（Redis 版若同步实现会阻塞 EventLoop）。Task 14 已写明。
+- 与 spec 的三处偏差（均已在 Global Constraints 里写明理由）：
+  1. `RateLimiter` 契约从同步 `tryAcquire` 改为 `Mono<RateLimitDecision>`（Redis 版同步实现会阻塞 EventLoop）。
+  2. `warmupMs` 字段保留但不实现预热装饰器 —— README 不再宣称「五种算法含预热」。
+  3. Redis「可用」的判据改为显式开关 `gateway.redis.enabled`，不再用 `ReactiveStringRedisTemplate` bean 是否为 null（Spring Boot 自动配置无条件提供该 bean）。
+- **审核发现的 8 个缺口与处置**（都是计划原有缺陷）：
+  1. `apiKeyId` 没定义来源 → 定为 `X-Api-Key` 的 SHA-256 前 16 位；无该头时 `api_key` 维度整条跳过；原始密钥不写进 Redis key。
+  2. `scope`/`target` 匹配未定义 → `instance` 按实例名或 `"*"`，`api_key` 按 key 标识或 `"*"`；Redis key 用**解析后的实际目标**（`rl:{scope}:{actual}`）。
+  3. 「Redis 可用」判据失效 → 见上，改显式开关。
+  4. `warmupMs` 无人读 → 见上，明确本阶段不做。
+  5. 启动加载与空表语义未定义 → `loadLatest` 表空不动；`ConfigSubscriber.start()` 做「loadLatest → appliedVersion=currentVersion → 订阅」；`appliedVersion` 只存一份。
+  6. **`-1` 哨兵与 1ms 拒绝撞车** → Lua 拒绝改 `-(wait+1)`（恒 `<=-2`），`-1` 只留给 Java 侧的失败；Task 4/5 脚本与 Global Constraints 已改。
+  7. 无发布接口 → 补 `POST /admin/api/versions`（payload + description，createdBy 取 token 哈希前 8 位），发布与回滚都要 `ConfigBroadcaster.publish`。
+  8. **限流放在 `tryAcquire()` 之后会泄漏探针位** → 拒绝时先 `recorder.release(instance.name())` 再抛 `RateLimitExceededException`；Task 14 的接线代码已改。
 - 未覆盖（W4）：其余三个协议、指标、调用历史、计费；W5：控制台。
 - 依赖：`spring-boot-starter-jdbc`、`flyway-core`、`h2`（test）、`spring-boot-starter-data-redis-reactive`、`testcontainers`（test）。本机 Docker 已起，`redis:7-alpine` 已拉取。
+
+
