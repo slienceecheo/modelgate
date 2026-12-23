@@ -14,12 +14,16 @@ import reactor.core.publisher.Mono;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Guards {@code /admin/**} with a shared token.
+ * Guards {@code /admin/api/**} with a shared token.
  *
  * <p>Deliberately minimal: one token, compared as a header. There is no user table, no session and no role
  * model — the console is an operator tool on a loopback-bound gateway, and the real access control story is the
  * data plane's. An empty configured token disables the check entirely, which is the dev default and is logged
  * loudly once at startup by the gateway banner.
+ *
+ * <p>Only the API is guarded, not the console's static files. The SPA has to load before a token can be typed
+ * into it, so {@code /admin/index.html} is public; the token lives in the page's sessionStorage and is sent on
+ * every {@code /admin/api} call.
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 10)
@@ -36,7 +40,7 @@ public class AdminTokenFilter implements WebFilter {
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
         String path = exchange.getRequest().getPath().value();
-        if (!path.startsWith("/admin") || configuredToken.isBlank()) {
+        if (!path.startsWith("/admin/api") || configuredToken.isBlank()) {
             return chain.filter(exchange);
         }
 
