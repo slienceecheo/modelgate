@@ -334,7 +334,7 @@ gateway, not of the breaker tripping.
 | GET | `/v1/models` | Every enabled route alias |
 | GET | `/actuator/prometheus` | Micrometer meters, Prometheus text format |
 | GET | `/admin/index.html` | The console bundle (public; `/admin` redirects here) |
-| GET | `/admin/api/overview` | Topology counts, open circuits, down instances, calls, cost, and the headline metrics: `requestCount`, `errorCount`, `errorRate`, `qps`, `p50Ms`, `p95Ms`, `p99Ms` |
+| GET | `/admin/api/overview` | Topology counts, open circuits, down instances, calls, cost, and the headline metrics: `requestCount`, `errorCount`, `errorRate`, `cancelledCount`, `qps`, `p50Ms`, `p95Ms`, `p99Ms` |
 | GET | `/admin/api/services` | Services with instances, health and circuit state |
 | GET | `/admin/api/routes` | Model alias → service, priority, enabled |
 | GET | `/admin/api/ratelimits` | Every rule |

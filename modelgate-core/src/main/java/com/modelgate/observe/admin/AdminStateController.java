@@ -134,7 +134,10 @@ public class AdminStateController {
                     item.put("enabled", instance.enabled());
                     item.put("health", health.of(instance.name()).name());
                     CircuitSnapshot breaker = breakerSnapshots.get(instance.name());
-                    item.put("circuitState", breaker == null ? "CLOSED" : breaker.state().name());
+                    // UNKNOWN rather than CLOSED when the registry has no breaker for this name: reporting a
+                    // state the gateway does not actually have would hide a registry that is out of step with
+                    // the configured topology. (Normally reconcile gives every configured instance one.)
+                    item.put("circuitState", breaker == null ? "UNKNOWN" : breaker.state().name());
                 }
             }
             return array;
