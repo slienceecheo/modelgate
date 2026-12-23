@@ -95,6 +95,23 @@ class AdminStateApiTest {
         assertTrue(overviewDouble("errorRate") > 0.0, "errorRate follows from errorCount");
     }
 
+    @Test
+    void aRequestThatNeverReachesThePipelineIsStillCounted() {
+        // An unknown model fails in RouteResolver, before the pipeline writes any timer. If the handler did not
+        // record it, a gateway answering nothing but 404s would report a zero error rate.
+        long requests = overviewField("requestCount");
+        long errors = overviewField("errorCount");
+
+        client().post().uri("/v1/chat/completions")
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                .bodyValue("{\"model\":\"no-such-alias\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
+                .exchange()
+                .expectStatus().isNotFound();
+
+        awaitUntil(() -> overviewField("requestCount") > requests, "a 404 was not counted as a request");
+        assertTrue(overviewField("errorCount") > errors, "a 404 is an error");
+    }
+
     private long overviewField(String name) {
         Number value = client().get().uri("/admin/api/overview")
                 .exchange()

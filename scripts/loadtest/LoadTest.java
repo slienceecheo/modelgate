@@ -21,6 +21,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * every connection open for {@code --duration} seconds and reports how many streams were admitted and the time to
  * first token — the number that matters for a streaming gateway.
  *
+ * <p>A stream counts as served only when it yields at least one SSE frame <em>and</em> reaches its
+ * {@code data: [DONE]} terminator, so a gateway that truncates after the first chunk shows up as errors rather
+ * than as a perfect success rate.
+ *
  * <pre>
  *   java scripts/loadtest/LoadTest.java --url http://127.0.0.1:18080/v1/chat/completions \
  *        --requests 1000 --concurrency 50
@@ -135,19 +139,26 @@ public final class LoadTest {
                             continue;
                         }
                         long firstFrameAt = 0;
+                        boolean sawDone = false;
                         try (var lines = response.body()) {
                             var iterator = lines.iterator();
                             // Read every line to the end, including after [DONE]: a stream closed early does not
                             // return its connection to the pool, so breaking here would make every request open a
-                            // new socket and burn through the ephemeral port range within a minute of load.
+                            // new socket and burn through the ephemeral range within a minute of load.
                             while (iterator.hasNext()) {
                                 String line = iterator.next();
                                 if (firstFrameAt == 0 && line.startsWith("data:")) {
                                     firstFrameAt = System.nanoTime();
                                 }
+                                if (line.contains("[DONE]")) {
+                                    sawDone = true;
+                                }
                             }
                         }
-                        if (firstFrameAt > 0) {
+                        // A stream is served only if it produced a frame *and* reached its terminator. Counting a
+                        // truncated stream as ok would let a gateway that dies after the first chunk report a
+                        // perfect success rate, which is the opposite of what this tool is for.
+                        if (firstFrameAt > 0 && sawDone) {
                             ttfts.add((firstFrameAt - t0) / 1_000_000);
                             ok.incrementAndGet();
                         } else {
