@@ -91,7 +91,8 @@ public class ConfigSubscriber implements SmartLifecycle {
             LOG.warn("could not load the latest config version at startup: {}", e.toString());
         }
 
-        if (!properties.enabled() || template == null) {
+        if (template == null) {
+            LOG.warn("no Redis client available; config updates will only arrive via the reconciler");
             return;
         }
         try {
