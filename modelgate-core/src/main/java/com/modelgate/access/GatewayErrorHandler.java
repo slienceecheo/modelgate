@@ -1,6 +1,7 @@
 package com.modelgate.access;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.modelgate.observe.MetricsRecorder;
 import com.modelgate.pipeline.RateLimitExceededException;
 import com.modelgate.pipeline.UpstreamException;
 import com.modelgate.route.ModelNotFoundException;
@@ -37,9 +38,11 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
     private static final Logger LOG = LoggerFactory.getLogger(GatewayErrorHandler.class);
 
     private final ObjectMapper mapper;
+    private final MetricsRecorder metrics;
 
-    public GatewayErrorHandler(ObjectMapper mapper) {
+    public GatewayErrorHandler(ObjectMapper mapper, MetricsRecorder metrics) {
         this.mapper = mapper;
+        this.metrics = metrics;
     }
 
     @Override
@@ -58,6 +61,10 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
         }
 
         String message = mapping.status() >= 500 ? mapping.publicMessage() : throwable.getMessage();
+        if (throwable instanceof NoAvailableInstanceException) {
+            metrics.recordRequest("", "", "", false, MetricsRecorder.Outcome.REJECTED,
+                    since(exchange.getAttributes().get(RequestIdWebFilter.START_NANOS_ATTRIBUTE)));
+        }
         if (throwable instanceof RateLimitExceededException rateLimited) {
             long retrySeconds = Math.max(1,
                     (long) Math.ceil(rateLimited.retryAfter().toMillis() / 1000.0));
@@ -78,6 +85,14 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
         exchange.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
         DataBuffer buffer = exchange.getResponse().bufferFactory().wrap(body);
         return exchange.getResponse().writeWith(Mono.just(buffer));
+    }
+
+    /** Nanoseconds elapsed since the filter recorded the request start; zero when the attribute is absent. */
+    private static long since(Object startNanos) {
+        if (startNanos instanceof Long start) {
+            return Math.max(0, System.nanoTime() - start);
+        }
+        return 0L;
     }
 
     private static Mapping map(Throwable throwable) {

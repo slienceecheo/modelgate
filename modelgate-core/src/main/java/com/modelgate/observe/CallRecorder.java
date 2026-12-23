@@ -37,6 +37,7 @@ public class CallRecorder implements SmartLifecycle {
 
     private final AtomicReference<reactor.core.Disposable> running = new AtomicReference<>();
 
+    @org.springframework.beans.factory.annotation.Autowired
     public CallRecorder(CallRecordRepository repository, MetricsRecorder metrics) {
         this(repository, metrics, DEFAULT_CAPACITY, 500L);
     }

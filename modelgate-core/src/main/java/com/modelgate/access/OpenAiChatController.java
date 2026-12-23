@@ -40,14 +40,17 @@ public class OpenAiChatController {
         String affinityKey = exchange.getRequest().getHeaders().getFirst(ChatPipeline.AFFINITY_HEADER);
         String apiKeyId = ApiKeyIdentity.of(
                 exchange.getRequest().getHeaders().getFirst(ChatPipeline.API_KEY_HEADER));
+        Object requestIdAttribute = exchange.getAttributes().get(RequestIdWebFilter.ATTRIBUTE);
+        String requestId = requestIdAttribute == null ? null : requestIdAttribute.toString();
         return body.flatMap(node -> {
             CanonicalChatRequest request = wire.parseRequest(node);
             if (!request.stream()) {
-                return pipeline.complete(request, affinityKey, apiKeyId)
+                return pipeline.complete(request, affinityKey, apiKeyId, requestId)
                         .map(wire::formatResponse)
                         .flatMap(payload -> writer.json(response, 200, payload));
             }
-            return writer.sse(response, bridge.toFrames(pipeline.streamChunks(request, affinityKey, apiKeyId)));
+            return writer.sse(response,
+                    bridge.toFrames(pipeline.streamChunks(request, affinityKey, apiKeyId, requestId)));
         });
     }
 }

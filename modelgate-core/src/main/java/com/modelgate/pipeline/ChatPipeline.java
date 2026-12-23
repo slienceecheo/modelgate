@@ -1,5 +1,10 @@
 package com.modelgate.pipeline;
 
+import com.modelgate.observe.CallRecord;
+import com.modelgate.observe.CallRecorder;
+import com.modelgate.observe.MetricsRecorder;
+import com.modelgate.observe.PricingService;
+import com.modelgate.observe.TokenEstimator;
 import com.modelgate.ratelimit.RateLimitChain;
 import com.modelgate.ratelimit.RateLimitDecision;
 import com.modelgate.ratelimit.RateLimitRule;
@@ -11,13 +16,17 @@ import com.modelgate.spi.CanonicalChatResponse;
 import com.modelgate.spi.CanonicalStreamChunk;
 import com.modelgate.spi.InstanceView;
 import com.modelgate.spi.ProtocolAdapter;
+import com.modelgate.spi.TokenUsage;
 import com.modelgate.spi.UpstreamRequest;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
 
+import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * The request path between the wire format and the upstream.
@@ -26,9 +35,12 @@ import java.util.List;
  * attempt; a request is never encoded once and replayed. Selecting an instance also acquires its circuit
  * permit, which is why the outcome of the exchange must be reported back: see {@link OutcomeRecorder}. A probe
  * permit in particular has to be settled either by an outcome or by {@code release}, or that instance's
- * breaker stays half-open until the probe times out — including on the two paths where no request is ever sent:
- * an encoding failure, and a rate-limit refusal. Both sit <em>after</em> selection, because the instance name
- * needed by the instance-scoped rules is only known once an instance has been picked.
+ * breaker stays half-open until the probe times out — including on the paths where no request is ever sent: an
+ * encoding failure and a rate-limit refusal.
+ *
+ * <p>Observation is a side channel: every metric and call-record call here swallows its own failures, and the
+ * call-record queue drops rather than blocks. Nothing on this path may become slower or less reliable because
+ * the observability backend is having a bad day.
  */
 @Component
 public class ChatPipeline {
@@ -42,24 +54,32 @@ public class ChatPipeline {
     private final UpstreamClient upstream;
     private final OutcomeRecorder recorder;
     private final RateLimitChain rateLimitChain;
+    private final MetricsRecorder metrics;
+    private final CallRecorder callRecorder;
+    private final PricingService pricing;
 
     public ChatPipeline(RouteResolver resolver, CandidateSelector selector, AdapterRegistry adapters,
-            UpstreamClient upstream, OutcomeRecorder recorder, RateLimitChain rateLimitChain) {
+            UpstreamClient upstream, OutcomeRecorder recorder, RateLimitChain rateLimitChain,
+            MetricsRecorder metrics, CallRecorder callRecorder, PricingService pricing) {
         this.resolver = resolver;
         this.selector = selector;
         this.adapters = adapters;
         this.upstream = upstream;
         this.recorder = recorder;
         this.rateLimitChain = rateLimitChain;
+        this.metrics = metrics;
+        this.callRecorder = callRecorder;
+        this.pricing = pricing;
     }
 
     public Mono<CanonicalChatResponse> complete(CanonicalChatRequest request, String affinityKey,
-            String apiKeyId) {
+            String apiKeyId, String requestId) {
         return Mono.defer(() -> {
             Selection selection = selector.select(resolver.resolve(request.model()), affinityKey);
             InstanceView instance = selection.instance();
+            Exchange exchange = new Exchange(requestId, apiKeyId, request, instance, selection.adapterType(), false);
 
-            return admit(request, selection, instance, apiKeyId).then(Mono.defer(() -> {
+            return admit(selection, instance, apiKeyId).then(Mono.defer(() -> {
                 Attempt attempt;
                 try {
                     attempt = attemptFor(request, selection);
@@ -70,6 +90,7 @@ public class ChatPipeline {
 
                 recorder.enter(instance.name());
                 long start = System.nanoTime();
+                AtomicReference<CanonicalChatResponse> result = new AtomicReference<>();
                 return upstream.post(attempt.wire())
                         .flatMap(response -> {
                             if (response.status() < 200 || response.status() >= 300) {
@@ -82,11 +103,24 @@ public class ChatPipeline {
                         })
                         .onErrorMap(UpstreamClient::isTransportFailure,
                                 error -> new UpstreamException(502, "upstream unreachable", error))
-                        .doOnNext(response -> recorder.recordSuccess(instance.name(),
-                                System.nanoTime() - start))
+                        .doOnNext(response -> {
+                            result.set(response);
+                            recorder.recordSuccess(instance.name(), System.nanoTime() - start);
+                        })
                         .doOnError(error -> recorder.recordFailure(instance.name(), error))
                         .doFinally(signal -> {
-                            if (signal == SignalType.CANCEL || signal == SignalType.ON_ERROR) {
+                            if (signal == SignalType.CANCEL) {
+                                metrics.recordRequest(instance.service(), instance.name(), selection.adapterType(),
+                                        false, MetricsRecorder.Outcome.CANCELLED, System.nanoTime() - start);
+                                metrics.recordClientDisconnect();
+                                return;
+                            }
+                            TokenUsage usage = TokenEstimator.preferReported(
+                                    result.get() == null ? null : result.get().usage(),
+                                    request, result.get() == null ? null : result.get().content());
+                            finish(exchange, signal == SignalType.ON_COMPLETE, 200, usage,
+                                    null, System.nanoTime() - start, null);
+                            if (signal == SignalType.ON_ERROR) {
                                 recorder.release(instance.name());
                             }
                             recorder.exit(instance.name());
@@ -96,12 +130,13 @@ public class ChatPipeline {
     }
 
     public Flux<CanonicalStreamChunk> streamChunks(CanonicalChatRequest request, String affinityKey,
-            String apiKeyId) {
+            String apiKeyId, String requestId) {
         return Flux.defer(() -> {
             Selection selection = selector.select(resolver.resolve(request.model()), affinityKey);
             InstanceView instance = selection.instance();
+            Exchange exchange = new Exchange(requestId, apiKeyId, request, instance, selection.adapterType(), true);
 
-            return admit(request, selection, instance, apiKeyId).thenMany(Flux.defer(() -> {
+            return admit(selection, instance, apiKeyId).thenMany(Flux.defer(() -> {
                 Attempt attempt;
                 try {
                     attempt = attemptFor(request, selection);
@@ -112,14 +147,44 @@ public class ChatPipeline {
 
                 recorder.enter(instance.name());
                 long start = System.nanoTime();
+                StringBuilder text = new StringBuilder();
+                AtomicReference<TokenUsage> reported = new AtomicReference<>();
+                AtomicReference<Long> firstChunkAt = new AtomicReference<>(0L);
+
                 return attempt.adapter().decodeStream(upstream.postStream(attempt.wire()))
                         .onErrorMap(UpstreamClient::isTransportFailure,
                                 error -> new UpstreamException(502, "upstream unreachable", error))
-                        .doOnComplete(() -> recorder.recordSuccess(instance.name(),
-                                System.nanoTime() - start))
+                        .doOnNext(chunk -> {
+                            long now = System.nanoTime();
+                            firstChunkAt.compareAndSet(0L, now);
+                            if (chunk.delta() != null) {
+                                text.append(chunk.delta());
+                            }
+                            if (chunk.usage() != null) {
+                                reported.set(chunk.usage());
+                            }
+                        })
+                        .doOnComplete(() -> recorder.recordSuccess(instance.name(), System.nanoTime() - start))
                         .doOnError(error -> recorder.recordFailure(instance.name(), error))
                         .doFinally(signal -> {
-                            if (signal == SignalType.CANCEL || signal == SignalType.ON_ERROR) {
+                            long elapsed = System.nanoTime() - start;
+                            if (signal == SignalType.CANCEL) {
+                                metrics.recordRequest(instance.service(), instance.name(),
+                                        selection.adapterType(), true,
+                                        MetricsRecorder.Outcome.CANCELLED, elapsed);
+                                metrics.recordClientDisconnect();
+                                return;
+                            }
+                            Long ttft = firstChunkAt.get();
+                            if (ttft != null && ttft > 0) {
+                                metrics.recordFirstToken(instance.modelName() == null
+                                        ? request.model() : instance.modelName(), ttft - start);
+                            }
+                            TokenUsage usage = TokenEstimator.preferReported(
+                                    reported.get(), request, text.toString());
+                            finish(exchange, signal == SignalType.ON_COMPLETE, 200, usage,
+                                    null, elapsed, ttft == null || ttft == 0 ? null : (ttft - start) / 1_000_000);
+                            if (signal == SignalType.ON_ERROR) {
                                 recorder.release(instance.name());
                             }
                             recorder.exit(instance.name());
@@ -128,12 +193,40 @@ public class ChatPipeline {
         });
     }
 
+    /** Write the request metric, the token counters and (when the call completed) one call record. */
+    private void finish(Exchange exchange, boolean complete, int status, TokenUsage usage,
+            String errorCode, long durationNanos, Long ttftMs) {
+        InstanceView instance = exchange.instance();
+        String model = instance.modelName() == null ? exchange.request().model() : instance.modelName();
+        MetricsRecorder.Outcome outcome = complete
+                ? MetricsRecorder.Outcome.SUCCESS : MetricsRecorder.Outcome.FAILURE;
+
+        metrics.recordRequest(instance.service(), instance.name(), exchange.adapterType(),
+                exchange.stream(), outcome, durationNanos);
+
+        if (!complete) {
+            callRecorder.record(new CallRecord(exchange.requestId(), exchange.apiKeyId(), model,
+                    instance.name(), exchange.adapterType(), exchange.stream(), status,
+                    usage.promptTokens(), usage.completionTokens(),
+                    BigDecimal.ZERO, pricing.currency(model), ttftMs,
+                    durationNanos / 1_000_000, errorCode == null ? "upstream_error" : errorCode,
+                    Instant.now()));
+            return;
+        }
+
+        metrics.recordTokens(model, usage.promptTokens(), usage.completionTokens());
+        callRecorder.record(new CallRecord(exchange.requestId(), exchange.apiKeyId(), model,
+                instance.name(), exchange.adapterType(), exchange.stream(), 200,
+                usage.promptTokens(), usage.completionTokens(),
+                pricing.cost(model, usage), pricing.currency(model), ttftMs,
+                durationNanos / 1_000_000, null, Instant.now()));
+    }
+
     /**
      * Apply the rules that match this instance and caller. A refusal returns an error <em>and</em> hands back
      * the circuit permit that selection already took: nothing was sent, so the permit must not stay held.
      */
-    private Mono<RateLimitDecision> admit(CanonicalChatRequest request, Selection selection,
-            InstanceView instance, String apiKeyId) {
+    private Mono<RateLimitDecision> admit(Selection selection, InstanceView instance, String apiKeyId) {
         List<RateLimitRule> rules = resolver.rulesFor(instance.name(), apiKeyId);
         if (rules.isEmpty()) {
             return Mono.just(RateLimitDecision.allow(Long.MAX_VALUE));
@@ -142,6 +235,7 @@ public class ChatPipeline {
                 .flatMap(decision -> {
                     if (!decision.allowed()) {
                         recorder.release(instance.name());
+                        metrics.recordRateLimited(decision.scope());
                         return Mono.error(new RateLimitExceededException(
                                 decision.retryAfter(), instance.name(),
                                 decision.scope(), decision.limit()));
@@ -156,5 +250,10 @@ public class ChatPipeline {
     }
 
     private record Attempt(ProtocolAdapter adapter, UpstreamRequest wire) {
+    }
+
+    /** Per-request facts the observation path needs after the reactive chain has unwound. */
+    private record Exchange(String requestId, String apiKeyId, CanonicalChatRequest request,
+            InstanceView instance, String adapterType, boolean stream) {
     }
 }

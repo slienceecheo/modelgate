@@ -17,3 +17,16 @@ gateway:
     enabled: false
   admin:
     token: ""
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: prometheus,health
+  endpoint:
+    prometheus:
+      enabled: true
+  prometheus:
+    metrics:
+      export:
+        enabled: true

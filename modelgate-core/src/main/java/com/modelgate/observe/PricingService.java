@@ -32,12 +32,13 @@ public class PricingService {
     private final JdbcClient jdbc;
     private volatile Map<String, ModelPrice> prices = Map.of();
 
+    @org.springframework.beans.factory.annotation.Autowired
     public PricingService(JdbcClient jdbc) {
         this.jdbc = jdbc;
     }
 
     /** Test seam: a service backed by an in-memory price table and no database. */
-    static PricingService inMemory(Map<String, ModelPrice> seed) {
+    public static PricingService inMemory(Map<String, ModelPrice> seed) {
         return new PricingService(null, seed);
     }
 
