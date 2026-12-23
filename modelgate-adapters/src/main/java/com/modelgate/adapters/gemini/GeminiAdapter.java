@@ -103,7 +103,7 @@ public class GeminiAdapter implements ProtocolAdapter {
             JsonNode candidate = root.path("candidates").path(0);
             JsonNode usage = root.path("usageMetadata");
             return new CanonicalChatResponse(
-                    "",
+                    com.modelgate.adapters.support.StreamIds.next(),
                     root.path("modelVersion").asText(""),
                     textOf(candidate.path("content").path("parts")),
                     candidate.path("finishReason").asText("STOP"),
@@ -118,16 +118,17 @@ public class GeminiAdapter implements ProtocolAdapter {
     public Flux<CanonicalStreamChunk> decodeStream(Flux<String> upstreamPayloads) {
         return Flux.defer(() -> {
             AtomicBoolean finished = new AtomicBoolean(false);
+            String streamId = com.modelgate.adapters.support.StreamIds.next();
             return upstreamPayloads
                     .map(payload -> payload == null ? "" : payload.trim())
                     .filter(payload -> !payload.isEmpty())
                     .filter(payload -> !payload.equals("[") && !payload.equals("]") && !payload.equals(","))
                     .takeWhile(payload -> !finished.get())
-                    .flatMap(payload -> Flux.fromIterable(parseChunk(payload, finished)));
+                    .flatMap(payload -> Flux.fromIterable(parseChunk(payload, finished, streamId)));
         });
     }
 
-    private List<CanonicalStreamChunk> parseChunk(String payload, AtomicBoolean finished) {
+    private List<CanonicalStreamChunk> parseChunk(String payload, AtomicBoolean finished, String streamId) {
         JsonNode root;
         try {
             root = mapper.readTree(payload);
@@ -154,7 +155,7 @@ public class GeminiAdapter implements ProtocolAdapter {
         if (finishReason != null) {
             finished.set(true);
         }
-        return List.of(new CanonicalStreamChunk("", "", null,
+        return List.of(new CanonicalStreamChunk(streamId, "", null,
                 text.isEmpty() ? null : text, finishReason, usage));
     }
 

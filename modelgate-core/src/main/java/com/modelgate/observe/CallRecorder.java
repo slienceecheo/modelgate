@@ -77,12 +77,15 @@ public class CallRecorder implements SmartLifecycle {
         if (running.get() != null) {
             return;
         }
+        // JDBC is blocking: run the flush on boundedElastic rather than the shared parallel scheduler that
+        // Flux.interval defaults to, so a slow database cannot starve other timers.
         reactor.core.Disposable subscription =
                 reactor.core.publisher.Flux.interval(Duration.ofMillis(flushIntervalMillis))
                         .flatMap(tick -> reactor.core.publisher.Flux.defer(() -> {
                             flushOnce();
                             return reactor.core.publisher.Flux.empty();
                         }))
+                        .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
                         .subscribe();
         running.set(subscription);
     }
@@ -93,6 +96,8 @@ public class CallRecorder implements SmartLifecycle {
         if (subscription != null) {
             subscription.dispose();
         }
+        // Best effort: write what is left so a graceful shutdown does not throw away queued records.
+        flushOnce();
     }
 
     @Override

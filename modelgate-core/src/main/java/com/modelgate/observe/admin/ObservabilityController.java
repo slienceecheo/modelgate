@@ -112,9 +112,16 @@ public class ObservabilityController {
             return error(response, HttpStatus.BAD_REQUEST, "invalid_payload",
                     "inputPerMtok and outputPerMtok are required");
         }
+        if (!parsed.path("inputPerMtok").isNumber() || !parsed.path("outputPerMtok").isNumber()) {
+            return error(response, HttpStatus.BAD_REQUEST, "invalid_payload",
+                    "inputPerMtok and outputPerMtok must be numbers");
+        }
 
         BigDecimal input = parsed.path("inputPerMtok").decimalValue();
         BigDecimal output = parsed.path("outputPerMtok").decimalValue();
+        if (input.signum() < 0 || output.signum() < 0) {
+            return error(response, HttpStatus.BAD_REQUEST, "invalid_payload", "prices must not be negative");
+        }
         String currency = parsed.path("currency").asText("USD");
 
         return Mono.fromCallable(() -> {

@@ -116,4 +116,20 @@ class GeminiAdapterTest {
                 .assertNext(c -> assertEquals("ok", c.delta()))
                 .verifyComplete();
     }
+
+    @Test
+    void everyChunkOfOneStreamCarriesTheSameSynthesisedId() {
+        List<String> payloads = List.of(
+                "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}]}",
+                "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"b\"}]}}]}");
+
+        List<CanonicalStreamChunk> chunks =
+                adapter.decodeStream(Flux.fromIterable(payloads)).collectList().block();
+
+        assertNotNull(chunks);
+        assertEquals(2, chunks.size());
+        assertFalse(chunks.get(0).id().isBlank(), "Gemini sends no id, so the adapter must synthesise one");
+        assertEquals(chunks.get(0).id(), chunks.get(1).id(),
+                "one response must not look like several");
+    }
 }

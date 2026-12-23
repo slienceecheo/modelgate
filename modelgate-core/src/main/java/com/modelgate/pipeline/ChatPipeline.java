@@ -91,6 +91,7 @@ public class ChatPipeline {
                 recorder.enter(instance.name());
                 long start = System.nanoTime();
                 AtomicReference<CanonicalChatResponse> result = new AtomicReference<>();
+                AtomicReference<Throwable> terminal = new AtomicReference<>();
                 return upstream.post(attempt.wire())
                         .flatMap(response -> {
                             if (response.status() < 200 || response.status() >= 300) {
@@ -107,7 +108,10 @@ public class ChatPipeline {
                             result.set(response);
                             recorder.recordSuccess(instance.name(), System.nanoTime() - start);
                         })
-                        .doOnError(error -> recorder.recordFailure(instance.name(), error))
+                        .doOnError(error -> {
+                            terminal.set(error);
+                            recorder.recordFailure(instance.name(), error);
+                        })
                         .doFinally(signal -> {
                             if (signal == SignalType.CANCEL) {
                                 metrics.recordRequest(instance.service(), instance.name(), selection.adapterType(),
@@ -118,8 +122,8 @@ public class ChatPipeline {
                             TokenUsage usage = TokenEstimator.preferReported(
                                     result.get() == null ? null : result.get().usage(),
                                     request, result.get() == null ? null : result.get().content());
-                            finish(exchange, signal == SignalType.ON_COMPLETE, 200, usage,
-                                    null, System.nanoTime() - start, null);
+                            finish(exchange, signal == SignalType.ON_COMPLETE, terminal.get(), usage,
+                                    System.nanoTime() - start, null);
                             if (signal == SignalType.ON_ERROR) {
                                 recorder.release(instance.name());
                             }
@@ -150,6 +154,7 @@ public class ChatPipeline {
                 StringBuilder text = new StringBuilder();
                 AtomicReference<TokenUsage> reported = new AtomicReference<>();
                 AtomicReference<Long> firstChunkAt = new AtomicReference<>(0L);
+                AtomicReference<Throwable> terminal = new AtomicReference<>();
 
                 return attempt.adapter().decodeStream(upstream.postStream(attempt.wire()))
                         .onErrorMap(UpstreamClient::isTransportFailure,
@@ -165,7 +170,10 @@ public class ChatPipeline {
                             }
                         })
                         .doOnComplete(() -> recorder.recordSuccess(instance.name(), System.nanoTime() - start))
-                        .doOnError(error -> recorder.recordFailure(instance.name(), error))
+                        .doOnError(error -> {
+                            terminal.set(error);
+                            recorder.recordFailure(instance.name(), error);
+                        })
                         .doFinally(signal -> {
                             long elapsed = System.nanoTime() - start;
                             if (signal == SignalType.CANCEL) {
@@ -182,8 +190,8 @@ public class ChatPipeline {
                             }
                             TokenUsage usage = TokenEstimator.preferReported(
                                     reported.get(), request, text.toString());
-                            finish(exchange, signal == SignalType.ON_COMPLETE, 200, usage,
-                                    null, elapsed, ttft == null || ttft == 0 ? null : (ttft - start) / 1_000_000);
+                            finish(exchange, signal == SignalType.ON_COMPLETE, terminal.get(), usage,
+                                    elapsed, ttft == null || ttft == 0 ? null : (ttft - start) / 1_000_000);
                             if (signal == SignalType.ON_ERROR) {
                                 recorder.release(instance.name());
                             }
@@ -193,24 +201,33 @@ public class ChatPipeline {
         });
     }
 
-    /** Write the request metric, the token counters and (when the call completed) one call record. */
-    private void finish(Exchange exchange, boolean complete, int status, TokenUsage usage,
-            String errorCode, long durationNanos, Long ttftMs) {
+    /**
+     * Write the request metric, the token counters and one call record.
+     *
+     * <p>A failure row carries the real {@code status} and an {@code error_code}: the plan's failure table
+     * distinguishes an upstream 4xx from a 5xx or a decode failure, and a row stamped {@code 200} would tell a
+     * consumer the opposite of what happened. The status comes from the terminal exception — an
+     * {@link UpstreamException} carries the upstream status (502 for transport/decode failures), anything else
+     * is a gateway-side error and maps to 500.
+     */
+    private void finish(Exchange exchange, boolean complete, Throwable terminal, TokenUsage usage,
+            long durationNanos, Long ttftMs) {
         InstanceView instance = exchange.instance();
         String model = instance.modelName() == null ? exchange.request().model() : instance.modelName();
-        MetricsRecorder.Outcome outcome = complete
-                ? MetricsRecorder.Outcome.SUCCESS : MetricsRecorder.Outcome.FAILURE;
+        boolean ok = complete;
 
         metrics.recordRequest(instance.service(), instance.name(), exchange.adapterType(),
-                exchange.stream(), outcome, durationNanos);
+                exchange.stream(),
+                ok ? MetricsRecorder.Outcome.SUCCESS : MetricsRecorder.Outcome.FAILURE, durationNanos);
 
-        if (!complete) {
+        if (!ok) {
+            int status = statusOf(terminal);
+            String errorCode = errorCodeOf(terminal);
             callRecorder.record(new CallRecord(exchange.requestId(), exchange.apiKeyId(), model,
                     instance.name(), exchange.adapterType(), exchange.stream(), status,
                     usage.promptTokens(), usage.completionTokens(),
                     BigDecimal.ZERO, pricing.currency(model), ttftMs,
-                    durationNanos / 1_000_000, errorCode == null ? "upstream_error" : errorCode,
-                    Instant.now()));
+                    durationNanos / 1_000_000, errorCode, Instant.now()));
             return;
         }
 
@@ -220,6 +237,28 @@ public class ChatPipeline {
                 usage.promptTokens(), usage.completionTokens(),
                 pricing.cost(model, usage), pricing.currency(model), ttftMs,
                 durationNanos / 1_000_000, null, Instant.now()));
+    }
+
+    private static int statusOf(Throwable terminal) {
+        if (terminal instanceof UpstreamException upstream) {
+            return upstream.status();
+        }
+        return 500;
+    }
+
+    private static String errorCodeOf(Throwable terminal) {
+        if (terminal instanceof UpstreamException upstream) {
+            int status = upstream.status();
+            if (status >= 400 && status < 500) {
+                return "upstream_4xx";
+            }
+            String message = upstream.getMessage();
+            if (message != null && message.contains("decode")) {
+                return "decode_error";
+            }
+            return "upstream_error";
+        }
+        return terminal == null ? "upstream_error" : "internal_error";
     }
 
     /**

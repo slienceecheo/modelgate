@@ -85,7 +85,7 @@ public class OllamaAdapter implements ProtocolAdapter {
             JsonNode root = mapper.readTree(response.body() == null ? "{}" : response.body());
             JsonNode message = root.path("message");
             return new CanonicalChatResponse(
-                    "",
+                    com.modelgate.adapters.support.StreamIds.next(),
                     root.path("model").asText(""),
                     message.path("content").asText(""),
                     "stop",
@@ -100,15 +100,16 @@ public class OllamaAdapter implements ProtocolAdapter {
     public Flux<CanonicalStreamChunk> decodeStream(Flux<String> upstreamPayloads) {
         return Flux.defer(() -> {
             AtomicBoolean finished = new AtomicBoolean(false);
+            String streamId = com.modelgate.adapters.support.StreamIds.next();
             return upstreamPayloads
                     .map(payload -> payload == null ? "" : payload.trim())
                     .filter(payload -> !payload.isEmpty())
                     .takeWhile(payload -> !finished.get())
-                    .flatMap(payload -> Flux.fromIterable(parseLine(payload, finished)));
+                    .flatMap(payload -> Flux.fromIterable(parseLine(payload, finished, streamId)));
         });
     }
 
-    private List<CanonicalStreamChunk> parseLine(String line, AtomicBoolean finished) {
+    private List<CanonicalStreamChunk> parseLine(String line, AtomicBoolean finished, String streamId) {
         JsonNode root;
         try {
             root = mapper.readTree(line);
@@ -127,7 +128,7 @@ public class OllamaAdapter implements ProtocolAdapter {
 
         if (done) {
             finished.set(true);
-            return List.of(new CanonicalStreamChunk("", model, role, content, "stop",
+            return List.of(new CanonicalStreamChunk(streamId, model, role, content, "stop",
                     new TokenUsage(root.path("prompt_eval_count").asInt(0),
                             root.path("eval_count").asInt(0))));
         }
@@ -135,6 +136,6 @@ public class OllamaAdapter implements ProtocolAdapter {
         if (role == null && (content == null || content.isEmpty())) {
             return List.of();
         }
-        return List.of(new CanonicalStreamChunk("", model, role, content, null, null));
+        return List.of(new CanonicalStreamChunk(streamId, model, role, content, null, null));
     }
 }

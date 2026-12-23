@@ -94,7 +94,8 @@ of the backend depth this gateway is about.
 
 ## Observability
 
-Micrometer meters, scrapable at `/actuator/prometheus`:
+Micrometer meters, scrapable at `/actuator/prometheus`. Names below are the Micrometer form; Prometheus
+appends `_seconds` to timers and `_total` to counters (`gateway.request.duration` → `gateway_request_duration_seconds`).
 
 | Meter | Tags | Notes |
 | --- | --- | --- |
@@ -115,8 +116,8 @@ route it somewhere else).
 **Call history.** `call_record` gets one row per completed call, written by a background flusher — a bounded
 queue (4096) flushed every 500 ms in batches of up to 200. When the queue is full the record is dropped and
 `gateway.call_record.dropped` is incremented: losing an audit row is cheaper than blocking a request behind a
-slow database. `GET /admin/api/calls?offset=&limit=` pages the rows; `totalCost` is the sum of the page's cost
-column.
+slow database. `GET /admin/api/calls?offset=&limit=` pages the rows; `totalCost` is `SUM(cost)` over the whole
+table, not just the page.
 
 **Pricing.** `model_price` is per million tokens. The table is cached in memory at startup and refreshed on
 every `PUT /admin/api/pricing/{model}`; `cost` is stamped onto the `call_record` at write time, so a later price

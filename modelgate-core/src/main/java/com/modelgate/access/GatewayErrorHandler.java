@@ -60,11 +60,21 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
             return Mono.empty();
         }
 
-        String message = mapping.status() >= 500 ? mapping.publicMessage() : throwable.getMessage();
+        if (exchange.getResponse().isCommitted()) {
+            LOG.warn("response already committed, closing without an error body: {}", mapping.code());
+            return Mono.empty();
+        }
+
+        // "Nothing to route to" is a request outcome, not a call: it is counted in the request timer (as
+        // `rejected`, with the instance and adapter tags empty because there was no instance) and never
+        // written to call_record. `service` is empty too: NoAvailableInstanceException carries the alias,
+        // not the service, and inventing one would put a wrong label on a dashboard.
         if (throwable instanceof NoAvailableInstanceException) {
             metrics.recordRequest("", "", "", false, MetricsRecorder.Outcome.REJECTED,
                     since(exchange.getAttributes().get(RequestIdWebFilter.START_NANOS_ATTRIBUTE)));
         }
+
+        String message = mapping.status() >= 500 ? mapping.publicMessage() : throwable.getMessage();
         if (throwable instanceof RateLimitExceededException rateLimited) {
             long retrySeconds = Math.max(1,
                     (long) Math.ceil(rateLimited.retryAfter().toMillis() / 1000.0));
