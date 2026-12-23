@@ -1,5 +1,6 @@
 package com.modelgate.control.admin;
 
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
@@ -37,10 +38,26 @@ public class ApiKeyRepository {
                 .optional();
     }
 
+    /**
+     * Insert a key, or report that its identity is already registered.
+     *
+     * <p>The unique constraint on {@code key_hash} is the authority here, not a prior {@code SELECT}: a select
+     * followed by an insert is two statements with a window between them, and two operators registering the
+     * same key at once would both pass the check. Catching the constraint violation is the only check that
+     * cannot race, so a duplicate returns empty rather than throwing — the controller turns it into 409.
+     */
     public Optional<ApiKeyRow> create(String keyHash, String name) {
-        jdbc.sql("INSERT INTO api_key (key_hash, name, enabled) VALUES (?, ?, ?)")
-                .params(keyHash, name, true)
-                .update();
+        try {
+            jdbc.sql("INSERT INTO api_key (key_hash, name, enabled) VALUES (?, ?, ?)")
+                    .params(keyHash, name, true)
+                    .update();
+        } catch (DuplicateKeyException duplicate) {
+            return Optional.empty();
+        }
+        return byHash(keyHash);
+    }
+
+    public Optional<ApiKeyRow> byHash(String keyHash) {
         return jdbc.sql("SELECT id, key_hash, name, enabled FROM api_key WHERE key_hash = ?")
                 .param(keyHash)
                 .query((rs, rowNum) -> map(rs))

@@ -74,8 +74,17 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
                     since(exchange.getAttributes().get(RequestIdWebFilter.START_NANOS_ATTRIBUTE)));
         }
 
-        String message = mapping.status() >= 500 ? mapping.publicMessage() : throwable.getMessage();
-        if (throwable instanceof RateLimitExceededException rateLimited) {
+        // A rate-limit refusal never reached an instance either, so it belongs in the same `rejected` bucket.
+        // The exception carries the instance whose rule refused, not the service, so `service` stays empty: the
+        // alias resolution that would name it is not available here without redoing the routing lookup, and a
+        // wrong label is worse than an empty one.
+        boolean rateLimitedRefusal = throwable instanceof RateLimitExceededException;
+        if (rateLimitedRefusal) {
+            RateLimitExceededException rateLimited = (RateLimitExceededException) throwable;
+            metrics.recordRequest("", rateLimited.instanceName(), "", false,
+                    MetricsRecorder.Outcome.REJECTED,
+                    since(exchange.getAttributes().get(RequestIdWebFilter.START_NANOS_ATTRIBUTE)));
+
             long retrySeconds = Math.max(1,
                     (long) Math.ceil(rateLimited.retryAfter().toMillis() / 1000.0));
             exchange.getResponse().getHeaders().set("Retry-After", String.valueOf(retrySeconds));
@@ -86,6 +95,10 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
                 exchange.getResponse().getHeaders().set("X-RateLimit-Reset-Requests",
                         retrySeconds + "s");
             }
+        }
+
+        String message = mapping.status() >= 500 ? mapping.publicMessage() : throwable.getMessage();
+        if (rateLimitedRefusal) {
             // Do not echo the exception message: it names the instance, which is internal topology.
             message = "rate limit exceeded";
         }

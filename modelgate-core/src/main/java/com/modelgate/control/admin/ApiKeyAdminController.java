@@ -28,6 +28,9 @@ import java.nio.charset.StandardCharsets;
 @RestController
 public class ApiKeyAdminController {
 
+    /** Mirrors {@code api_key.name VARCHAR(128)}; a longer name would be a database error, not a client 400. */
+    private static final int NAME_MAX_LENGTH = 128;
+
     private final ApiKeyRepository repository;
     private final ObjectMapper mapper;
 
@@ -56,19 +59,31 @@ public class ApiKeyAdminController {
     /**
      * Register a key. Body: {@code {"name": "...", "key": "..."}}. The key is hashed before storage; a request
      * without a key is rejected rather than storing a placeholder.
+     *
+     * <p>The body is taken as bytes and decoded as UTF-8 here, rather than bound to a {@code String}. A
+     * {@code String} parameter is decoded with whatever charset the caller declared — or with none, in which
+     * case the bytes are reinterpreted under the default — so a client that posts UTF-8 with
+     * {@code Content-Type: text/plain} would either 500 or store mojibake in {@code name}. Fixing the charset
+     * to UTF-8 makes the result independent of the request's declared type.
      */
     @PostMapping("/admin/api/apikeys")
-    public Mono<Void> create(@RequestBody(required = false) String body, ServerHttpResponse response) {
+    public Mono<Void> create(@RequestBody(required = false) byte[] body, ServerHttpResponse response) {
         JsonNode parsed;
         try {
-            parsed = body == null || body.isBlank() ? mapper.createObjectNode() : mapper.readTree(body);
+            parsed = body == null || body.length == 0
+                    ? mapper.createObjectNode()
+                    : mapper.readTree(new String(body, StandardCharsets.UTF_8));
         } catch (Exception e) {
             return error(response, HttpStatus.BAD_REQUEST, "invalid_payload", "payload is not valid JSON");
         }
-        String name = parsed.path("name").asText("");
+        String name = parsed.path("name").asText("").trim();
         String key = parsed.path("key").asText("");
         if (name.isBlank() || key.isBlank()) {
             return error(response, HttpStatus.BAD_REQUEST, "invalid_payload", "name and key are required");
+        }
+        if (name.length() > NAME_MAX_LENGTH) {
+            return error(response, HttpStatus.BAD_REQUEST, "invalid_payload",
+                    "name must be at most " + NAME_MAX_LENGTH + " characters");
         }
 
         String keyHash = ApiKeyIdentity.of(key);

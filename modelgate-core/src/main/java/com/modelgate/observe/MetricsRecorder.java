@@ -45,19 +45,43 @@ public class MetricsRecorder {
         this.registry = registry;
     }
 
+    /**
+     * Record one request three ways, because the three answers need three shapes.
+     *
+     * <p>{@code gateway.request.duration} carries the full tag set for per-instance drilldown. A percentile
+     * cannot be summed from those timers, though: one slow failure timer among many fast success timers makes
+     * the median-of-per-timers jump, so {@code gateway.request.latency} is the untagged roll-up whose own
+     * percentiles <em>are</em> the gateway-wide ones. {@code gateway.requests} counts outcomes, so a total never
+     * depends on which tag combinations happen to exist.
+     */
     public void recordRequest(String service, String instance, String adapter, boolean stream,
             Outcome outcome, long durationNanos) {
         try {
+            String outcomeTag = outcome == null ? Outcome.FAILURE.tag() : outcome.tag();
+            long clamped = Math.max(0, durationNanos);
+
             Timer.builder("gateway.request.duration")
                     .description("Request duration at the gateway")
                     .tag("service", orEmpty(service))
                     .tag("instance", orEmpty(instance))
                     .tag("adapter", orEmpty(adapter))
                     .tag("stream", String.valueOf(stream))
-                    .tag("outcome", outcome == null ? Outcome.FAILURE.tag() : outcome.tag())
+                    .tag("outcome", outcomeTag)
                     .publishPercentiles(0.5, 0.95, 0.99)
                     .register(registry)
-                    .record(Math.max(0, durationNanos), TimeUnit.NANOSECONDS);
+                    .record(clamped, TimeUnit.NANOSECONDS);
+
+            Timer.builder("gateway.request.latency")
+                    .description("Every request, no tags: its percentiles are the gateway-wide percentiles")
+                    .publishPercentiles(0.5, 0.95, 0.99)
+                    .register(registry)
+                    .record(clamped, TimeUnit.NANOSECONDS);
+
+            Counter.builder("gateway.requests")
+                    .description("Requests by outcome")
+                    .tag("outcome", outcomeTag)
+                    .register(registry)
+                    .increment();
         } catch (RuntimeException e) {
             debug(e);
         }

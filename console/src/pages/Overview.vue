@@ -17,6 +17,7 @@ interface Overview {
   requestCount: number
   errorCount: number
   errorRate: number
+  cancelledCount: number
   qps: number
   p50Ms: number
   p95Ms: number
@@ -69,7 +70,7 @@ onMounted(load)
     <template v-if="data">
       <el-row :gutter="12" v-if="true">
         <el-col :span="4" :key="'qps'"><el-card shadow="never"><div class="k">QPS</div><div class="v">{{ data.qps.toFixed(2) }}</div><div class="s">run average</div></el-card></el-col>
-        <el-col :span="4"><el-card shadow="never"><div class="k">Error rate</div><div class="v">{{ (data.errorRate * 100).toFixed(2) }}%</div><div class="s">{{ data.errorCount }} / {{ data.requestCount }}</div></el-card></el-col>
+        <el-col :span="4"><el-card shadow="never"><div class="k">Error rate</div><div class="v">{{ (data.errorRate * 100).toFixed(2) }}%</div><div class="s">{{ data.errorCount }} / {{ data.requestCount }}<span v-if="data.cancelledCount"> · {{ data.cancelledCount }} cancelled</span></div></el-card></el-col>
         <el-col :span="4"><el-card shadow="never"><div class="k">P95</div><div class="v">{{ data.p95Ms.toFixed(1) }} ms</div><div class="s">p50 {{ data.p50Ms.toFixed(1) }} · p99 {{ data.p99Ms.toFixed(1) }}</div></el-card></el-col>
         <el-col :span="4"><el-card shadow="never"><div class="k">Active instances</div><div class="v">{{ data.instances - data.downInstances }}</div><div class="s">{{ data.downInstances }} down</div></el-card></el-col>
         <el-col :span="4"><el-card shadow="never"><div class="k">Open circuits</div><div class="v">{{ data.openCircuits }}</div><div class="s">of {{ data.instances }}</div></el-card></el-col>

@@ -101,12 +101,20 @@ appends `_seconds` to timers and `_total` to counters (`gateway.request.duration
 
 | Meter | Tags | Notes |
 | --- | --- | --- |
-| `gateway.request.duration` | `service`, `instance`, `adapter`, `stream`, `outcome` | `outcome` ∈ `success` / `failure` / `rejected` / `cancelled` |
+| `gateway.request.duration` | `service`, `instance`, `adapter`, `stream`, `outcome` | per-instance drilldown; `outcome` ∈ `success` / `failure` / `rejected` / `cancelled` |
+| `gateway.request.latency` | — | every request in one untagged timer, so its percentiles are the gateway-wide ones |
+| `gateway.requests` | `outcome` | one counter per outcome; totals are sums, and an outcome that never happened is simply absent |
 | `gateway.ttft` | `model` | streaming time to first token |
 | `gateway.tokens` | `model`, `type` | `type` ∈ `prompt` / `completion` |
 | `gateway.ratelimit.rejected` | `scope` | |
 | `gateway.client.disconnect` | — | |
 | `gateway.call_record.dropped` | — | a full call-record queue drops rather than blocks |
+
+**Why three request meters.** The tagged timer answers "which instance is slow" but cannot answer "how slow is
+the gateway": a percentile cannot be summed, and the median over per-tag timers is not the latency of the
+traffic — one slow failure timer beside a thousand fast success timers would win. `gateway.request.latency` is
+the untagged roll-up whose own percentiles are the real ones, and `gateway.requests` is the counter whose sums
+are the real totals.
 
 An instance that was never selected (a 503 or a 429) carries `instance=""` and `adapter=""`, not a null — the
 empty string is how "not applicable" is said, and Micrometer does not accept null.
@@ -338,10 +346,16 @@ gateway, not of the breaker tripping.
 | GET | `/admin/api/pricing` | Every price in the cache |
 | PUT | `/admin/api/pricing/{model}` | Upsert a price: `{inputPerMtok, outputPerMtok, currency}` |
 
-The overview's QPS / error rate / latency numbers come from the `gateway.request.duration` timers, not from
-`call_record`: a 429 or a 503 never reaches an upstream and is never written to history, so a database aggregate
-would report a healthier error rate than the gateway served. `qps` is the average over the process uptime;
-percentiles are the median across per-instance timers.
+The overview's QPS / error rate / latency numbers come from the meters, not from `call_record`: a 429 or a 503
+never reaches an upstream and is never written to history, so a database aggregate would report a healthier
+error rate than the gateway served. `requestCount` / `errorCount` / `cancelledCount` are sums over
+`gateway.requests` (failures and rejections are errors; a client disconnect is reported on its own);
+`p50Ms` / `p95Ms` / `p99Ms` are the percentiles of `gateway.request.latency`; `qps` is the average over the
+process uptime, not an instantaneous rate.
+
+`/admin/api/overview` responds with `requestCount`, `errorCount`, `errorRate`, `cancelledCount`, `qps`,
+`p50Ms`, `p95Ms`, `p99Ms` alongside the topology counts and `appliedVersion` / `latestVersion` (the applied
+version and the newest row in the database — they differ when a replica has fallen behind).
 
 Errors use the OpenAI envelope: `{"error":{"message","type","code"}}`. Status codes: `400` invalid request,
 `404` unknown model, `429` rate limited (with `Retry-After` and `x-ratelimit-*`), `502` upstream failure,

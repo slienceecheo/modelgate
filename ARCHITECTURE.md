@@ -33,7 +33,7 @@ POST /v1/chat/completions
   ├─ ProtocolAdapter.decode / decodeStream → canonical chunks
   ├─ OpenAiSseBridge        canonical chunks → OpenAI-compatible SSE frames, terminal data: [DONE]
   └─ OutcomeRecorder        breaker, health, in-flight counters
-     MetricsRecorder        gateway.request.duration{service,instance,adapter,stream,outcome}, ttft, tokens
+     MetricsRecorder        gateway.request.duration{...}, gateway.request.latency, gateway.requests, ttft, tokens
      CallRecorder           bounded queue → batched call_record rows
      PricingService         cost from the in-memory price table
 ```
@@ -114,6 +114,8 @@ Micrometer meters, scrapable at `/actuator/prometheus`:
 | Meter | Tags |
 | --- | --- |
 | `gateway.request.duration` | `service`, `instance`, `adapter`, `stream`, `outcome` (`success` / `failure` / `rejected` / `cancelled`) |
+| `gateway.request.latency` | none — one untagged timer, so its percentiles are the gateway-wide percentiles |
+| `gateway.requests` | `outcome` — one counter per outcome, the source of the overview's totals |
 | `gateway.ttft` | `model` |
 | `gateway.tokens` | `model`, `type` (`prompt` / `completion`) |
 | `gateway.ratelimit.rejected` | `scope` |
@@ -131,17 +133,26 @@ cheaper than blocking a request behind a slow database. `GET /admin/api/calls?of
 stamped onto the `call_record` at write time, so a later price change never rewrites history. An unpriced
 model costs zero.
 
-**The numbers on the overview page** come from the timers, not from `call_record`: a 429 or a 503 never
+**The numbers on the overview page** come from the meters, not from `call_record`: a 429 or a 503 never
 reaches an upstream and is therefore never written to the history, so a database aggregate would report a
 healthier error rate than the gateway served.
+
+Which meters, though, is not incidental. The tagged timer answers "which instance is slow" but cannot give the
+gateway's own percentiles: a percentile cannot be summed, and the median over per-tag timers lets one slow
+failure timer outvote a thousand fast successes. So there are three request meters — the tagged timer for
+drilldown, `gateway.request.latency` (untagged) whose percentiles are the real distribution, and
+`gateway.requests` (counter, tagged by outcome) whose sums are the real totals. `cancelled` is counted and
+reported separately: a client hanging up is not a gateway error.
 
 ## Console
 
 A Vue 3 + Vite + TypeScript SPA served from the jar at `/admin/index.html` (boot's static resources).
 Hash routing (`/#/overview`) — no SPA fallback needed. `X-Admin-Token` is typed into the page, kept in
-sessionStorage, and sent on every `/admin/api` call; `AdminTokenFilter` guards `/admin/api/**` only, since the
-page has to load before a token can be entered. Eight pages: overview, services, routes, rate limits,
-circuits & health, API keys, call history, usage & billing.
+sessionStorage, and sent on every `/admin/api` call. `AdminTokenFilter` guards `/admin/api/**` only, since the
+page has to load before a token can be entered, and it decides with the same `PathPattern` the router uses
+rather than a prefix test on the raw path: a prefix test misses matrix-parameter paths like
+`/admin;x/api/overview`, which Spring routes to the guarded handler all the same. Eight pages: overview,
+services, routes, rate limits, circuits & health, API keys, call history, usage & billing.
 
 ## Deliberately not done
 

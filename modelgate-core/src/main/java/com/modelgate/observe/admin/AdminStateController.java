@@ -12,7 +12,7 @@ import com.modelgate.control.SnapshotHolder;
 import com.modelgate.health.HealthRegistry;
 import com.modelgate.health.InstanceHealth;
 import com.modelgate.observe.CallRecordRepository;
-import com.modelgate.observe.PricingService;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.springframework.http.HttpStatus;
@@ -47,20 +47,18 @@ public class AdminStateController {
     private final HealthRegistry health;
     private final CircuitBreakerRegistry circuits;
     private final CallRecordRepository calls;
-    private final PricingService pricing;
     private final ConfigSubscriber subscriber;
     private final ConfigService configService;
     private final MeterRegistry meters;
     private final ObjectMapper mapper;
 
     public AdminStateController(SnapshotHolder holder, HealthRegistry health, CircuitBreakerRegistry circuits,
-            CallRecordRepository calls, PricingService pricing, ConfigSubscriber subscriber,
+            CallRecordRepository calls, ConfigSubscriber subscriber,
             ConfigService configService, MeterRegistry meters, ObjectMapper mapper) {
         this.holder = holder;
         this.health = health;
         this.circuits = circuits;
         this.calls = calls;
-        this.pricing = pricing;
         this.subscriber = subscriber;
         this.configService = configService;
         this.meters = meters;
@@ -97,6 +95,7 @@ public class AdminStateController {
             root.put("requestCount", stats.count());
             root.put("errorCount", stats.errors());
             root.put("errorRate", stats.count() == 0 ? 0.0 : (double) stats.errors() / stats.count());
+            root.put("cancelledCount", stats.cancelled());
             root.put("qps", stats.qps());
             root.put("p50Ms", stats.p50Ms());
             root.put("p95Ms", stats.p95Ms());
@@ -111,6 +110,9 @@ public class AdminStateController {
     public Mono<Void> services(ServerHttpResponse response) {
         return Mono.fromCallable(() -> {
             ConfigSnapshot snapshot = holder.current();
+            // Read the breaker map once; `forInstance` would create a breaker for a name it has not seen, and a
+            // page load must not mutate the registry it is reporting on.
+            Map<String, CircuitSnapshot> breakerSnapshots = circuits.snapshots();
             ArrayNode array = mapper.createArrayNode();
             for (ConfigSnapshot.ServiceDef service : snapshot.services()) {
                 ObjectNode node = array.addObject();
@@ -131,7 +133,8 @@ public class AdminStateController {
                     item.put("weight", instance.weight());
                     item.put("enabled", instance.enabled());
                     item.put("health", health.of(instance.name()).name());
-                    item.put("circuitState", circuits.forInstance(instance.name()).snapshot().state().name());
+                    CircuitSnapshot breaker = breakerSnapshots.get(instance.name());
+                    item.put("circuitState", breaker == null ? "CLOSED" : breaker.state().name());
                 }
             }
             return array;
@@ -197,46 +200,60 @@ public class AdminStateController {
     }
 
     /**
-     * Aggregate the request timers. Each instance × adapter × stream × outcome combination is its own timer, so
-     * the totals are sums over all of them; taking one timer would report a fraction of the traffic.
+     * Aggregate the request counters and the single gateway-wide latency roll-up.
+     *
+     * <p>The counts come from {@code gateway.requests}, which carries one counter per outcome — summing them
+     * cannot double count the way summing timers can, and an outcome that never occurred is simply absent.
+     * Failures and rejections are errors; a cancellation is the client's doing and is reported separately
+     * rather than inflating the error rate.
+     *
+     * <p>The percentiles come from {@code gateway.request.latency}, which is deliberately untagged: a percentile
+     * cannot be summed, and a median over per-tag timers is not the latency of the traffic (one slow failure
+     * timer would outvote a thousand fast successes). One untagged timer gives the real distribution.
      */
-    private RequestStats requestStats() {
-        List<Timer> timers = meters.find("gateway.request.duration").timers().stream().toList();
-        long count = 0;
-        long errors = 0;
-        for (Timer timer : timers) {
-            long timerCount = timer.count();
-            count += timerCount;
-            String outcome = timer.getId().getTag("outcome");
-            if (outcome != null && !"success".equals(outcome)) {
-                errors += timerCount;
+    RequestStats requestStats() {
+        long requests = 0;
+        long success = 0;
+        long failure = 0;
+        long rejected = 0;
+        long cancelled = 0;
+        for (Counter counter : meters.find("gateway.requests").counters()) {
+            long count = (long) counter.count();
+            requests += count;
+            String outcome = counter.getId().getTag("outcome");
+            if ("success".equals(outcome)) {
+                success += count;
+            } else if ("cancelled".equals(outcome)) {
+                cancelled += count;
+            } else if ("rejected".equals(outcome)) {
+                rejected += count;
+            } else {
+                failure += count;
             }
         }
 
         double uptimeSeconds = Math.max(1, ManagementFactory.getRuntimeMXBean().getUptime() / 1000.0);
-        double qps = count / uptimeSeconds;
+        double qps = requests / uptimeSeconds;
 
-        // Percentiles are per-timer; report the median of the per-timer p95 across instances rather than inventing
-        // a global percentile, which summing cannot produce. The page labels these as per-instance percentiles.
-        double p50 = percentileAcross(timers, 0.5);
-        double p95 = percentileAcross(timers, 0.95);
-        double p99 = percentileAcross(timers, 0.99);
+        Timer latency = meters.find("gateway.request.latency").timer();
+        double p50 = percentile(latency, 0.5);
+        double p95 = percentile(latency, 0.95);
+        double p99 = percentile(latency, 0.99);
 
-        return new RequestStats(count, errors, qps, p50, p95, p99);
+        return new RequestStats(requests, failure + rejected, cancelled, qps,
+                p50, p95, p99);
     }
 
-    private static double percentileAcross(List<Timer> timers, double percentile) {
-        List<Double> values = timers.stream()
-                .map(timer -> timer.takeSnapshot().percentileValues())
-                .flatMap(java.util.Arrays::stream)
-                .filter(value -> Math.abs(value.percentile() - percentile) < 1e-9)
-                .map(value -> value.value(TimeUnit.MILLISECONDS))
-                .sorted()
-                .toList();
-        if (values.isEmpty()) {
+    private static double percentile(Timer timer, double percentile) {
+        if (timer == null) {
             return 0.0;
         }
-        return values.get(values.size() / 2);
+        for (var value : timer.takeSnapshot().percentileValues()) {
+            if (Math.abs(value.percentile() - percentile) < 1e-9) {
+                return value.value(TimeUnit.MILLISECONDS);
+            }
+        }
+        return 0.0;
     }
 
     private Mono<Void> write(ServerHttpResponse response, HttpStatus status,
@@ -247,6 +264,7 @@ public class AdminStateController {
         return response.writeWith(Mono.just(response.bufferFactory().wrap(bytes)));
     }
 
-    private record RequestStats(long count, long errors, double qps, double p50Ms, double p95Ms, double p99Ms) {
+    record RequestStats(long count, long errors, long cancelled, double qps,
+            double p50Ms, double p95Ms, double p99Ms) {
     }
 }

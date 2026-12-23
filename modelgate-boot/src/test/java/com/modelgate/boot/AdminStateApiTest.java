@@ -1,5 +1,6 @@
 package com.modelgate.boot;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.modelgate.control.ConfigService;
 import com.modelgate.control.SnapshotHolder;
 import org.junit.jupiter.api.Test;
@@ -9,6 +10,8 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.reactive.server.WebTestClient;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class AdminStateApiTest {
@@ -70,6 +73,61 @@ class AdminStateApiTest {
                 .jsonPath("$.p50Ms").isNumber()
                 .jsonPath("$.p95Ms").isNumber()
                 .jsonPath("$.p99Ms").isNumber();
+    }
+
+    /**
+     * The counts must be real, not placeholders. This instance points at {@code 127.0.0.1:1} — nothing listens
+     * there — so one chat request is guaranteed to fail upstream while still being a counted request. If the
+     * counters were broken the overview would keep reporting zeros and this would fail.
+     */
+    @Test
+    void overviewCountsARequestThatFailedUpstream() {
+        client().post().uri("/v1/chat/completions")
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                .bodyValue("{\"model\":\"alias\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
+                .exchange()
+                .expectStatus().isEqualTo(502);
+
+        // The request timer is written from the pipeline's `doFinally`, which runs when the error has finished
+        // propagating — in practice just after the response. Give it a moment rather than assuming ordering.
+        awaitUntil(() -> overviewField("requestCount") >= 1, "requestCount never moved above zero");
+        assertTrue(overviewField("errorCount") >= 1, "a 502 is an error");
+        assertTrue(overviewDouble("errorRate") > 0.0, "errorRate follows from errorCount");
+    }
+
+    private long overviewField(String name) {
+        Number value = client().get().uri("/admin/api/overview")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody(JsonNode.class)
+                .returnResult().getResponseBody()
+                .get(name).numberValue();
+        return value == null ? 0 : value.longValue();
+    }
+
+    private double overviewDouble(String name) {
+        JsonNode node = client().get().uri("/admin/api/overview")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody(JsonNode.class)
+                .returnResult().getResponseBody();
+        return node.get(name).doubleValue();
+    }
+
+    private static void awaitUntil(java.util.function.BooleanSupplier condition, String message) {
+        long deadline = System.nanoTime() + java.time.Duration.ofSeconds(5).toNanos();
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        throw new AssertionError(message);
     }
 
     /**
