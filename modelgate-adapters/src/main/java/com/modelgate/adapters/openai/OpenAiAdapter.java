@@ -92,7 +92,51 @@ public class OpenAiAdapter implements ProtocolAdapter {
 
     @Override
     public Flux<CanonicalStreamChunk> decodeStream(Flux<String> upstreamPayloads) {
-        return Flux.error(new UnsupportedOperationException("streaming decode lands in the next task"));
+        return upstreamPayloads
+                .concatMap(payload -> Flux.just(payload == null ? "" : payload.trim()))
+                .takeWhile(payload -> !payload.isEmpty() && !"[DONE]".equals(payload))
+                .flatMap(payload -> Flux.fromIterable(parsePayload(payload)));
+    }
+
+    /**
+     * One upstream payload yields at most one canonical chunk. Unparseable payloads and finish-without-content
+     * frames yield nothing, which keeps the bridge free of shape checks.
+     */
+    private java.util.List<CanonicalStreamChunk> parsePayload(String payload) {
+        JsonNode root;
+        try {
+            root = mapper.readTree(payload);
+        } catch (Exception e) {
+            return java.util.List.of();
+        }
+        if (root == null || root.isMissingNode()) {
+            return java.util.List.of();
+        }
+
+        String id = root.path("id").asText("");
+        String model = root.path("model").asText("");
+        JsonNode choices = root.path("choices");
+        JsonNode usageNode = root.path("usage");
+
+        if (!choices.isArray() || choices.isEmpty()) {
+            if (usageNode.isObject()) {
+                return java.util.List.of(new CanonicalStreamChunk(id, model, null, null, null, usage(usageNode)));
+            }
+            return java.util.List.of();
+        }
+
+        JsonNode choice = choices.path(0);
+        JsonNode delta = choice.path("delta");
+        String role = delta.hasNonNull("role") ? delta.path("role").asText() : null;
+        String content = delta.hasNonNull("content") ? delta.path("content").asText() : null;
+        String finishReason = choice.hasNonNull("finish_reason") ? choice.path("finish_reason").asText() : null;
+        TokenUsage usage = usageNode.isObject() ? usage(usageNode) : null;
+
+        return java.util.List.of(new CanonicalStreamChunk(id, model, role, content, finishReason, usage));
+    }
+
+    private static TokenUsage usage(JsonNode node) {
+        return new TokenUsage(node.path("prompt_tokens").asInt(0), node.path("completion_tokens").asInt(0));
     }
 
     private static String joinUrl(String baseUrl, String path) {

@@ -9,6 +9,8 @@ import com.modelgate.spi.TokenUsage;
 import com.modelgate.spi.UpstreamRequest;
 import com.modelgate.spi.UpstreamResponse;
 import org.junit.jupiter.api.Test;
+import reactor.core.publisher.Flux;
+import reactor.test.StepVerifier;
 
 import java.util.List;
 import java.util.Map;
@@ -82,5 +84,32 @@ class OpenAiAdapterTest {
         assertEquals("stop", response.finishReason());
         assertEquals(new TokenUsage(10, 2), response.usage());
         assertEquals("chatcmpl-1", response.id());
+    }
+
+    @Test
+    void decodeStreamParsesSsePayloadsAndStopsAtDone() {
+        List<String> payloads = List.of(
+                "{\"id\":\"c1\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,"
+                        + "\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}",
+                "not-json",
+                "{\"id\":\"c1\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,"
+                        + "\"delta\":{\"content\":\"你\"},\"finish_reason\":null}]}",
+                "{\"id\":\"c1\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,"
+                        + "\"delta\":{\"content\":\"好\"},\"finish_reason\":null}]}",
+                "{\"id\":\"c1\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,"
+                        + "\"delta\":{},\"finish_reason\":\"stop\"}]}",
+                "{\"id\":\"c1\",\"model\":\"gpt-4o-mini\",\"choices\":[],"
+                        + "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}",
+                "[DONE]",
+                "{\"id\":\"c1\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,"
+                        + "\"delta\":{\"content\":\"SHOULD-NOT-APPEAR\"},\"finish_reason\":null}]}");
+
+        StepVerifier.create(adapter.decodeStream(Flux.fromIterable(payloads)))
+                .assertNext(c -> assertEquals("assistant", c.role()))
+                .assertNext(c -> assertEquals("你", c.delta()))
+                .assertNext(c -> assertEquals("好", c.delta()))
+                .assertNext(c -> assertEquals("stop", c.finishReason()))
+                .assertNext(c -> assertEquals(new TokenUsage(10, 2), c.usage()))
+                .verifyComplete();
     }
 }
