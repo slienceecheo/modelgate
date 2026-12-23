@@ -13,7 +13,7 @@ class BootstrapConfigLoaderTest {
     @Test
     void mapsBootstrapPropertiesIntoSnapshot() {
         BootstrapProperties props = new BootstrapProperties(
-                List.of(new BootstrapProperties.ServiceProps("stub", "openai", null)),
+                List.of(new BootstrapProperties.ServiceProps("stub", "openai", null, null)),
                 List.of(new BootstrapProperties.InstanceProps("stub-1", "stub",
                         "http://127.0.0.1:9999", "gpt-4o-mini", null, null, null, null)),
                 List.of(new BootstrapProperties.RouteProps("gpt-4o-mini", "stub", null, null)),

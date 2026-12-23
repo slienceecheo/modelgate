@@ -17,11 +17,6 @@ public record BootstrapProperties(
         TunablesProps tunables) {
 
     public record ServiceProps(String name, String adapterType, String loadBalancer, Boolean enabled) {
-
-        /** Convenience for callers that do not set a balancing policy. */
-        public ServiceProps(String name, String adapterType, Boolean enabled) {
-            this(name, adapterType, null, enabled);
-        }
     }
 
     public record InstanceProps(

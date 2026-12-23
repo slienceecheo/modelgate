@@ -42,8 +42,13 @@ public class OutcomeRecorder {
         if (!isUpstreamFault(cause)) {
             return;
         }
+        // Only the breaker reacts to a failed request. Health is deliberately left alone: its passive counter
+        // would otherwise mark the instance DOWN after a handful of failures and remove it from the candidate
+        // list before the breaker ever collects enough requests to reach its own minimum volume — the breaker
+        // would then never trip, and the instance would be excluded by a different mechanism than the one the
+        // operator configured. Health answers "is this endpoint reachable", and that is what the active probe
+        // is for.
         circuits.forInstance(instanceName).onFailure(cause);
-        health.recordFailure(instanceName);
     }
 
     /** The attempt was abandoned before reaching the upstream; hand back its probe permit, record no verdict. */

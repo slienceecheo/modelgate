@@ -8,8 +8,9 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 
 /**
- * A stand-in for a real model server. It answers on the OpenAI chat path, and it deliberately has only three
- * behaviours: succeed, fail with 503, or stream — enough to exercise the gateway without any model or API key.
+ * A stand-in for a real model server. Started per test class by {@link #start(int)} and torn down by
+ * {@link #stop()} in that class's {@code @AfterAll}; a shared static instance was tempting and wrong, because
+ * the first test class to finish would shut it down under the feet of the next one.
  */
 public final class StubUpstream {
 
@@ -31,31 +32,43 @@ public final class StubUpstream {
 
             """;
 
-    private static final DisposableServer SERVER = HttpServer.create()
-            .host("127.0.0.1").port(0)
-            .route(routes -> routes.post("/v1/chat/completions", (req, res) ->
-                    req.receive().aggregate().asString().flatMap(body -> {
-                        if (body.contains("\"content\":\"FAIL\"")) {
-                            return res.status(503).header("Content-Type", "application/json")
-                                    .sendString(Mono.just("{\"error\":\"upstream busy\"}")).then();
-                        }
-                        if (body.contains("\"stream\":true")) {
-                            return res.header("Content-Type", "text/event-stream;charset=UTF-8")
-                                    .sendString(Mono.just(STREAM_BODY), StandardCharsets.UTF_8).then();
-                        }
-                        return res.header("Content-Type", "application/json;charset=UTF-8")
-                                .sendString(Mono.just(NON_STREAM_BODY), StandardCharsets.UTF_8).then();
-                    })))
-            .bindNow();
+    private static DisposableServer server;
 
     private StubUpstream() {
     }
 
-    public static int port() {
-        return ((InetSocketAddress) SERVER.address()).getPort();
+    /** Start a stub and return its port. Call {@link #stop()} when the class is finished. */
+    public static synchronized int start() {
+        if (server != null) {
+            return port();
+        }
+        server = HttpServer.create()
+                .host("127.0.0.1").port(0)
+                .route(routes -> routes.post("/v1/chat/completions", (req, res) ->
+                        req.receive().aggregate().asString().flatMap(body -> {
+                            if (body.contains("\"content\":\"FAIL\"")) {
+                                return res.status(503).header("Content-Type", "application/json")
+                                        .sendString(Mono.just("{\"error\":\"upstream busy\"}")).then();
+                            }
+                            if (body.contains("\"stream\":true")) {
+                                return res.header("Content-Type", "text/event-stream;charset=UTF-8")
+                                        .sendString(Mono.just(STREAM_BODY), StandardCharsets.UTF_8).then();
+                            }
+                            return res.header("Content-Type", "application/json;charset=UTF-8")
+                                    .sendString(Mono.just(NON_STREAM_BODY), StandardCharsets.UTF_8).then();
+                        })))
+                .bindNow();
+        return port();
     }
 
-    public static void dispose() {
-        SERVER.disposeNow();
+    public static synchronized int port() {
+        return ((InetSocketAddress) server.address()).getPort();
+    }
+
+    public static synchronized void stop() {
+        if (server != null) {
+            server.disposeNow();
+            server = null;
+        }
     }
 }

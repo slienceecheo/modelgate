@@ -8,11 +8,15 @@ import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
 /**
  * The OpenAI-compatible entry point. Requests and responses both use the OpenAI shape, so any OpenAI SDK
  * pointed at this host works unchanged.
+ *
+ * <p>{@code X-Affinity-Key} is passed through to instance selection so a caller that needs its requests to
+ * land on the same upstream (a warm cache, a stateful session) can ask for it.
  */
 @RestController
 public class OpenAiChatController {
@@ -31,15 +35,17 @@ public class OpenAiChatController {
     }
 
     @PostMapping("/v1/chat/completions")
-    public Mono<Void> chat(@RequestBody Mono<JsonNode> body, ServerHttpResponse response) {
+    public Mono<Void> chat(@RequestBody Mono<JsonNode> body, ServerWebExchange exchange,
+            ServerHttpResponse response) {
+        String affinityKey = exchange.getRequest().getHeaders().getFirst(ChatPipeline.AFFINITY_HEADER);
         return body.flatMap(node -> {
             CanonicalChatRequest request = wire.parseRequest(node);
             if (!request.stream()) {
-                return pipeline.complete(request)
+                return pipeline.complete(request, affinityKey)
                         .map(wire::formatResponse)
                         .flatMap(payload -> writer.json(response, 200, payload));
             }
-            return writer.sse(response, bridge.toFrames(pipeline.streamChunks(request)));
+            return writer.sse(response, bridge.toFrames(pipeline.streamChunks(request, affinityKey)));
         });
     }
 }

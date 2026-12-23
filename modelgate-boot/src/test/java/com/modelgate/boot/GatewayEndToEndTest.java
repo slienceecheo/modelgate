@@ -31,7 +31,7 @@ class GatewayEndToEndTest {
         registry.add("gateway.bootstrap.services[0].enabled", () -> "true");
         registry.add("gateway.bootstrap.instances[0].name", () -> "stub-1");
         registry.add("gateway.bootstrap.instances[0].service", () -> "stub");
-        registry.add("gateway.bootstrap.instances[0].base-url", () -> "http://127.0.0.1:" + StubUpstream.port());
+        registry.add("gateway.bootstrap.instances[0].base-url", () -> "http://127.0.0.1:" + StubUpstream.start());
         registry.add("gateway.bootstrap.instances[0].model-name", () -> "gpt-4o-mini");
         registry.add("gateway.bootstrap.instances[0].weight", () -> "1");
         registry.add("gateway.bootstrap.instances[0].enabled", () -> "true");
@@ -54,7 +54,7 @@ class GatewayEndToEndTest {
 
     @AfterAll
     static void stopStub() {
-        StubUpstream.dispose();
+        StubUpstream.stop();
     }
 
     @BeforeEach

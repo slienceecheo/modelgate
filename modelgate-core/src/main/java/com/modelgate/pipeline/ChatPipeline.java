@@ -1,7 +1,8 @@
 package com.modelgate.pipeline;
 
+import com.modelgate.route.CandidateSelector;
 import com.modelgate.route.RouteResolver;
-import com.modelgate.route.RoutingPlan;
+import com.modelgate.route.Selection;
 import com.modelgate.spi.CanonicalChatRequest;
 import com.modelgate.spi.CanonicalChatResponse;
 import com.modelgate.spi.CanonicalStreamChunk;
@@ -11,60 +12,92 @@ import com.modelgate.spi.UpstreamRequest;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.SignalType;
 
 /**
- * The request path between the wire format and the upstream. Routing and encoding happen in a supplier so
- * every subscriber gets its own attempt; a request is never encoded once and replayed.
+ * The request path between the wire format and the upstream.
  *
- * <p>Instance selection is deliberately trivial here — the first candidate — because the policies that pick
- * between candidates (weights, circuit state, health) arrive with the load balancer. Keeping the seam explicit
- * means that change is one method, not a rewrite.
+ * <p>Routing, filtering, endorsement and encoding all happen inside a supplier so every subscriber gets its own
+ * attempt; a request is never encoded once and replayed. Selecting an instance also acquires its circuit
+ * permit, which is why the outcome of the exchange must be reported back: see {@link OutcomeRecorder}. A probe
+ * permit in particular has to be settled either by an outcome or by {@code release}, or that instance's
+ * breaker stays half-open until the probe times out.
  */
 @Component
 public class ChatPipeline {
 
+    public static final String AFFINITY_HEADER = "X-Affinity-Key";
+
     private final RouteResolver resolver;
+    private final CandidateSelector selector;
     private final AdapterRegistry adapters;
     private final UpstreamClient upstream;
+    private final OutcomeRecorder recorder;
 
-    public ChatPipeline(RouteResolver resolver, AdapterRegistry adapters, UpstreamClient upstream) {
+    public ChatPipeline(RouteResolver resolver, CandidateSelector selector, AdapterRegistry adapters,
+            UpstreamClient upstream, OutcomeRecorder recorder) {
         this.resolver = resolver;
+        this.selector = selector;
         this.adapters = adapters;
         this.upstream = upstream;
+        this.recorder = recorder;
     }
 
-    public Mono<CanonicalChatResponse> complete(CanonicalChatRequest request) {
+    public Mono<CanonicalChatResponse> complete(CanonicalChatRequest request, String affinityKey) {
         return Mono.defer(() -> {
-            Attempt attempt = prepare(request);
+            Selection selection = selector.select(resolver.resolve(request.model()), affinityKey);
+            InstanceView instance = selection.instance();
+            Attempt attempt = attemptFor(request, selection);
+
+            recorder.enter(instance.name());
+            long start = System.nanoTime();
             return upstream.post(attempt.wire())
                     .flatMap(response -> {
                         if (response.status() < 200 || response.status() >= 300) {
                             return Mono.error(new UpstreamException(response.status(), response.body()));
                         }
                         return Mono.fromCallable(() -> attempt.adapter().decode(response))
-                                .onErrorMap(e -> !(e instanceof UpstreamException),
-                                        e -> new UpstreamException(502, "cannot decode upstream response", e));
+                                .onErrorMap(error -> !(error instanceof UpstreamException),
+                                        error -> new UpstreamException(502, "cannot decode upstream response", error));
                     })
                     .onErrorMap(UpstreamClient::isTransportFailure,
-                            e -> new UpstreamException(502, "upstream unreachable", e));
+                            error -> new UpstreamException(502, "upstream unreachable", error))
+                    .doOnNext(response -> recorder.recordSuccess(instance.name(), System.nanoTime() - start))
+                    .doOnError(error -> recorder.recordFailure(instance.name(), error))
+                    .doFinally(signal -> {
+                        if (signal == SignalType.CANCEL || signal == SignalType.ON_ERROR) {
+                            recorder.release(instance.name());
+                        }
+                        recorder.exit(instance.name());
+                    });
         });
     }
 
-    public Flux<CanonicalStreamChunk> streamChunks(CanonicalChatRequest request) {
+    public Flux<CanonicalStreamChunk> streamChunks(CanonicalChatRequest request, String affinityKey) {
         return Flux.defer(() -> {
-            Attempt attempt = prepare(request);
+            Selection selection = selector.select(resolver.resolve(request.model()), affinityKey);
+            InstanceView instance = selection.instance();
+            Attempt attempt = attemptFor(request, selection);
+
+            recorder.enter(instance.name());
+            long start = System.nanoTime();
             return attempt.adapter().decodeStream(upstream.postStream(attempt.wire()))
                     .onErrorMap(UpstreamClient::isTransportFailure,
-                            e -> new UpstreamException(502, "upstream unreachable", e));
+                            error -> new UpstreamException(502, "upstream unreachable", error))
+                    .doOnComplete(() -> recorder.recordSuccess(instance.name(), System.nanoTime() - start))
+                    .doOnError(error -> recorder.recordFailure(instance.name(), error))
+                    .doFinally(signal -> {
+                        if (signal == SignalType.CANCEL || signal == SignalType.ON_ERROR) {
+                            recorder.release(instance.name());
+                        }
+                        recorder.exit(instance.name());
+                    });
         });
     }
 
-    private Attempt prepare(CanonicalChatRequest request) {
-        RoutingPlan plan = resolver.resolve(request.model());
-        ProtocolAdapter adapter = adapters.byType(plan.adapterType());
-        InstanceView instance = plan.candidates().get(0);
-        UpstreamRequest wire = adapter.encode(request, instance);
-        return new Attempt(adapter, wire);
+    private Attempt attemptFor(CanonicalChatRequest request, Selection selection) {
+        ProtocolAdapter adapter = adapters.byType(selection.adapterType());
+        return new Attempt(adapter, adapter.encode(request, selection.instance()));
     }
 
     private record Attempt(ProtocolAdapter adapter, UpstreamRequest wire) {

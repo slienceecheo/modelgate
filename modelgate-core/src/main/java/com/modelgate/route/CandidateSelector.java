@@ -73,7 +73,7 @@ public class CandidateSelector {
             InstanceView picked = balancer.pick(remaining, affinityKey);
             CircuitBreaker breaker = circuits.forInstance(picked.name());
             if (breaker.tryAcquire()) {
-                return Optional.of(new Selection(picked, breaker, breaker.isHalfOpen()));
+                return Optional.of(new Selection(picked, plan.adapterType(), breaker, breaker.isHalfOpen()));
             }
             remaining.removeIf(candidate -> candidate.name().equals(picked.name()));
         }

@@ -5,7 +5,6 @@ import com.modelgate.control.SnapshotHolder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
-import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -25,7 +24,6 @@ import java.util.concurrent.atomic.AtomicReference;
  * <p>A {@link SmartLifecycle} rather than a scheduler annotation so {@link #probeOnce()} can be driven
  * synchronously from a test without waiting for a tick.
  */
-@Component
 public class HealthProbeScheduler implements SmartLifecycle {
 
     private static final Logger LOG = LoggerFactory.getLogger(HealthProbeScheduler.class);

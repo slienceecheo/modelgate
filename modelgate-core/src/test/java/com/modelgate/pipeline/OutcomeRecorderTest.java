@@ -19,7 +19,7 @@ class OutcomeRecorderTest {
     }
 
     @Test
-    void failureIsRecordedOnBothCircuitAndHealth() {
+    void aFailedRequestFeedsTheBreakerButLeavesHealthToTheProbe() {
         CircuitBreakerRegistry circuits = new CircuitBreakerRegistry(ConfigSnapshot.Tunables.defaults());
         HealthRegistry health = new HealthRegistry(ConfigSnapshot.Tunables.defaults());
         OutcomeRecorder recorder = recorder(circuits, health);
@@ -27,6 +27,8 @@ class OutcomeRecorderTest {
         recorder.recordFailure("a", new IllegalStateException("upstream 502"));
 
         assertEquals(1, circuits.forInstance("a").snapshot().windowFailures());
+        // Passive request failures must not mark the instance down: doing so would remove it from the
+        // candidates before the breaker could reach its minimum volume, and the breaker would never trip.
         assertEquals(com.modelgate.health.InstanceHealth.UNKNOWN, health.of("a"));
     }
 
