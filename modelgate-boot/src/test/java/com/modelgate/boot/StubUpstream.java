@@ -37,6 +37,20 @@ public final class StubUpstream {
     private StubUpstream() {
     }
 
+    /** Anthropic's {@code /v1/messages} response. */
+    public static final String ANTHROPIC_BODY = "{\"id\":\"msg_1\",\"model\":\"claude-3-5-sonnet\","
+            + "\"content\":[{\"type\":\"text\",\"text\":\"hello from claude\"}],"
+            + "\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}";
+
+    /** Gemini's {@code :generateContent} response. */
+    public static final String GEMINI_BODY = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello from gemini\"}]},"
+            + "\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2}}";
+
+    /** Ollama's {@code /api/chat} response. */
+    public static final String OLLAMA_BODY = "{\"model\":\"llama3.1\","
+            + "\"message\":{\"role\":\"assistant\",\"content\":\"hello from ollama\"},"
+            + "\"done\":true,\"prompt_eval_count\":3,\"eval_count\":2}";
+
     /** Start a stub and return its port. Call {@link #stop()} when the class is finished. */
     public static synchronized int start() {
         if (server != null) {
@@ -44,19 +58,35 @@ public final class StubUpstream {
         }
         server = HttpServer.create()
                 .host("127.0.0.1").port(0)
-                .route(routes -> routes.post("/v1/chat/completions", (req, res) ->
-                        req.receive().aggregate().asString().flatMap(body -> {
-                            if (body.contains("\"content\":\"FAIL\"")) {
-                                return res.status(503).header("Content-Type", "application/json")
-                                        .sendString(Mono.just("{\"error\":\"upstream busy\"}")).then();
-                            }
-                            if (body.contains("\"stream\":true")) {
-                                return res.header("Content-Type", "text/event-stream;charset=UTF-8")
-                                        .sendString(Mono.just(STREAM_BODY), StandardCharsets.UTF_8).then();
-                            }
+                .route(routes -> routes
+                        .post("/v1/chat/completions", (req, res) ->
+                                req.receive().aggregate().asString().flatMap(body -> {
+                                    if (body.contains("\"content\":\"FAIL\"")) {
+                                        return res.status(503).header("Content-Type", "application/json")
+                                                .sendString(Mono.just("{\"error\":\"upstream busy\"}")).then();
+                                    }
+                                    if (body.contains("\"stream\":true")) {
+                                        return res.header("Content-Type", "text/event-stream;charset=UTF-8")
+                                                .sendString(Mono.just(STREAM_BODY), StandardCharsets.UTF_8).then();
+                                    }
+                                    return res.header("Content-Type", "application/json;charset=UTF-8")
+                                            .sendString(Mono.just(NON_STREAM_BODY), StandardCharsets.UTF_8).then();
+                                }))
+                        .post("/v1/messages", (req, res) -> {
+                            req.receive().aggregate().asString().then();
                             return res.header("Content-Type", "application/json;charset=UTF-8")
-                                    .sendString(Mono.just(NON_STREAM_BODY), StandardCharsets.UTF_8).then();
-                        })))
+                                    .sendString(Mono.just(ANTHROPIC_BODY), StandardCharsets.UTF_8).then();
+                        })
+                        .post("/v1beta/models/gemini-1.5-flash:generateContent", (req, res) -> {
+                            req.receive().aggregate().asString().then();
+                            return res.header("Content-Type", "application/json;charset=UTF-8")
+                                    .sendString(Mono.just(GEMINI_BODY), StandardCharsets.UTF_8).then();
+                        })
+                        .post("/api/chat", (req, res) -> {
+                            req.receive().aggregate().asString().then();
+                            return res.header("Content-Type", "application/json;charset=UTF-8")
+                                    .sendString(Mono.just(OLLAMA_BODY), StandardCharsets.UTF_8).then();
+                        }))
                 .bindNow();
         return port();
     }
