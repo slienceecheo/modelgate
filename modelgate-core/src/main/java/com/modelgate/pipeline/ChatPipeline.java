@@ -104,6 +104,11 @@ public class ChatPipeline {
                         })
                         .onErrorMap(UpstreamClient::isTransportFailure,
                                 error -> new UpstreamException(502, "upstream unreachable", error))
+                        // Same reasoning as the stream path: anything that escapes the upstream call without
+                        // being an UpstreamException would be timed twice — once by this pipeline's
+                        // `doFinally` and once by the error handler as an unclassified rejection.
+                        .onErrorMap(error -> !(error instanceof UpstreamException),
+                                error -> new UpstreamException(502, "upstream request failed", error))
                         .doOnNext(response -> {
                             result.set(response);
                             recorder.recordSuccess(instance.name(), System.nanoTime() - start);
@@ -159,6 +164,13 @@ public class ChatPipeline {
                 return attempt.adapter().decodeStream(upstream.postStream(attempt.wire()))
                         .onErrorMap(UpstreamClient::isTransportFailure,
                                 error -> new UpstreamException(502, "upstream unreachable", error))
+                        // A stream that dies mid-flight (an abrupt close, a decode failure) is an upstream
+                        // fault, not a gateway one — and it has to say so with the same type the rest of the
+                        // pipeline uses. Anything else leaks out to the error handler as an unclassified
+                        // `RuntimeException`, which would be timed a second time there: once by `doFinally`
+                        // below (failure) and once by the handler (rejected).
+                        .onErrorMap(error -> !(error instanceof UpstreamException),
+                                error -> new UpstreamException(502, "upstream stream failed", error))
                         .doOnNext(chunk -> {
                             long now = System.nanoTime();
                             firstChunkAt.compareAndSet(0L, now);
