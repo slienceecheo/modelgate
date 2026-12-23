@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.modelgate.adapters.support.AdapterUrls;
 import com.modelgate.spi.CanonicalChatRequest;
 import com.modelgate.spi.CanonicalChatResponse;
 import com.modelgate.spi.CanonicalStreamChunk;
@@ -70,7 +71,7 @@ public class OpenAiAdapter implements ProtocolAdapter {
         Map<String, String> headers = new java.util.LinkedHashMap<>(instance.headers());
         headers.putIfAbsent("Content-Type", "application/json");
 
-        return new UpstreamRequest(joinUrl(instance.baseUrl(), CHAT_PATH), headers, body.toString());
+        return new UpstreamRequest(AdapterUrls.join(instance.baseUrl(), CHAT_PATH), headers, body.toString());
     }
 
     @Override
@@ -138,13 +139,5 @@ public class OpenAiAdapter implements ProtocolAdapter {
 
     private static TokenUsage usage(JsonNode node) {
         return new TokenUsage(node.path("prompt_tokens").asInt(0), node.path("completion_tokens").asInt(0));
-    }
-
-    private static String joinUrl(String baseUrl, String path) {
-        String base = baseUrl == null ? "" : baseUrl;
-        if (base.endsWith("/")) {
-            base = base.substring(0, base.length() - 1);
-        }
-        return base + path;
     }
 }
