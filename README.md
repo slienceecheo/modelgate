@@ -4,8 +4,76 @@ A unified access gateway for large language models: one OpenAI-compatible endpoi
 upstream providers. Requests are routed to a configured endpoint, translated by a protocol adapter, and the
 response — streaming or not — comes back in the OpenAI wire format, so existing SDKs work unchanged.
 
-Current milestone: **M2, governance chain.** Requests are filtered by health and circuit state, then balanced
-across the survivors. Rate limiting, the control-plane persistence layer, and the admin console follow.
+Current milestone: **M3, rate limiting and a persisted control plane.** Requests pass a rate-limit chain before
+they reach an upstream, and the topology lives in a versioned database table instead of a startup-only file.
+The admin console and the remaining protocol adapters follow.
+
+## Rate limiting
+
+Five algorithms, chosen per rule by name:
+
+| Name | Where | Notes |
+| --- | --- | --- |
+| `sliding-window` | local | Exact; keeps one timestamp per admitted request |
+| `token-bucket` | local | Bursts up to the limit, refilled at `limit / window` |
+| `leaky-bucket` | local | No burst credit; drains at `limit / window` |
+| `redis-sliding-window` | Redis | Exact across replicas, one sorted-set member per request |
+| `redis-sub-bucket` | Redis | Approximate; constant memory instead of one member per request |
+
+A rule is `{scope, target, algorithm, limit, windowMs, warmupMs}`. `scope` is `instance` (target: an instance
+name or `*`) or `api_key` (target: a key identity or `*`). The api-key identity is the first sixteen hex
+characters of the request's `X-Api-Key` SHA-256 — never the raw secret, which must not appear in a Redis key
+name. A request with no `X-Api-Key` skips api-key rules entirely.
+
+**Order and cost.** api-key rules are evaluated before instance rules. A refusal returns `429` with
+`Retry-After`, and **charges already made are not rolled back**: a request rejected by an instance rule has
+still consumed its caller's api-key budget. Buffering charges to roll them back needs a compensating write per
+refusal and can race with concurrent requests on the same key; the chosen trade-off errs toward sending fewer
+requests upstream.
+
+**Two things that are deliberately different from a naive implementation:**
+
+- **The Lua scripts read `redis.call('TIME')`, not the caller's clock.** Application clocks drift between
+  replicas, so a window boundary computed locally is a different instant on each one; the effective window then
+  stretches by the skew. Redis server time is one clock for all replicas.
+- **A refusal never returns `-1`.** The scripts answer `>= 0` (admitted, remaining quota), `<= -2` (refused,
+  retry after `-value - 1` ms), and `-1` only ever comes from the Java side when the Redis call itself failed.
+  The first draft returned `-wait`, which collided with that failure sentinel whenever the wait rounded to 1 ms
+  — a refusal would have been read as "Redis is down" and let through.
+
+`gateway.redis.enabled` decides whether the Redis algorithms run at all. An explicit switch, not "is a
+template bean present": Spring Boot auto-configuration always supplies one when the starter is on the classpath,
+even with no server behind it. With Redis off, the Redis algorithm names fall back to the local sliding window
+and log a warning; with Redis on but unreachable at runtime, the limiters fail open (allow) rather than turn a
+dependency outage into a site-wide `429`.
+
+## The control plane
+
+`config_version` is the single source of truth for the topology: one row is one complete payload (services,
+instances, routes, rate limits, tunables), and rows are only ever appended.
+
+- **Startup** loads the newest row into the snapshot. An empty table means the `gateway.bootstrap` configuration
+  runs as-is and no row is written for it.
+- **Writing** is `INSERT version = max + 1` inside a transaction, then a `PUBLISH` on `gateway:config`.
+- **Subscribing** replicas reload on a message only when it names a *newer* version than they have applied; an
+  older or duplicate message must not pull a replica backwards.
+- **A reconciler** compares the database's newest version to the applied version every five seconds. That is
+  the safety net for a lost broadcast, a replica that started between two messages, or Redis being off
+  entirely.
+- **Rollback appends.** It reads an old payload and writes it as the newest version; nothing is deleted, so the
+  history stays auditable and rolling back a rollback is just another rollback.
+- `api_key` is a separate table that is **not** part of the version history, so a rollback never resurrects or
+  removes a key.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/admin/api/versions` | Every version, newest fields inline, `current` flagged |
+| POST | `/admin/api/versions` | Publish a payload; optional `description`. Broadcasts |
+| POST | `/admin/api/versions/{v}/rollback` | Append version `v` as the newest. Broadcasts |
+| GET | `/admin/api/applied-version` | What this replica is running, plus what the database holds |
+
+`X-Admin-Token` guards `/admin/**` when `gateway.admin.token` is set. The audit trail records a hash of the
+token, never the token.
 
 ## The governance chain
 
@@ -166,12 +234,10 @@ instead — substitute the port when running it.
 Errors use the OpenAI envelope: `{"error":{"message","type","code"}}`. Status codes: `400` invalid request,
 `404` unknown model, `502` upstream failure, `503` no reachable endpoint.
 
-## What M2 does not do
+## What M3 does not do
 
 - One protocol (`openai`). Anthropic, Gemini, and Ollama adapters come next.
-- No rate limiting yet: the circuit breaker is the only load shedder.
-- No persistence: the topology is whatever `gateway.bootstrap` says at startup. Circuit and health state live
-  in memory and reset on restart.
-- No admin console and no metrics endpoint.
+- No warm-up decorator: `warmupMs` is part of the schema but no algorithm reads it.
+- No admin console, no metrics endpoint, no call history, no billing.
 - No tools, multimodal content parts, `response_format`, or `n`. A content array is rejected with a clear
   message rather than silently flattened.
