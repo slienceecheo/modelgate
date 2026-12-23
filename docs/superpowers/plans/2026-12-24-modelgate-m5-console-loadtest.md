@@ -27,6 +27,9 @@
 3. 压测数字**可复现**：`scripts/loadtest/LoadTest.java` 一条命令能重跑出同量级数字；报告里带机器规格 —— Task 8
 4. 控制台产物已进 jar：`modelgate-boot/src/main/resources/static/admin/index.html` 存在且 `/admin/index.html` 返回 200 —— Task 7 的 e2e
 5. 文档承诺与代码一致：README / ARCHITECTURE 里说的每个能力都在代码里 —— Task 9
+6. **总览页的五个数是 spec §5.10 那一组**（QPS / 错误率 / P95 / 活跃实例 / 熔断打开数），且它们来自 `MeterRegistry`
+   而不是 `call_record`（后者不含 429/503）—— Task 1 的 `overviewCarriesTheHeadlineMetricsTheSpecAsksFor`
+7. **压测的 stub 是多线程且 SSE 按帧定时**，不是 `fake-upstream.py` —— 否则并发测到的是 stub 的排队，Task 8 的第一步说明
 
 ## File Structure（W5 结束时新增）
 
@@ -59,13 +62,26 @@ ARCHITECTURE.md                                      架构说明（能直接贴
 - Test: `modelgate-boot/src/test/java/com/modelgate/boot/AdminStateApiTest.java`
 
 **Interfaces:**
-- Consumes: `SnapshotHolder`、`HealthRegistry`、`CircuitBreakerRegistry`、`CallRecordRepository`、`PricingService`、`ConfigService`
+- Consumes: `SnapshotHolder`、`HealthRegistry`、`CircuitBreakerRegistry`、`CallRecordRepository`、`PricingService`、`ConfigService`、`MeterRegistry`、`ConfigSubscriber`
 - Produces（全部 `Mono<Void>` + `ServerHttpResponse` 直写，`Mono.fromCallable(...).subscribeOn(boundedElastic())`）：
-  - `GET /admin/api/overview` → `{services, instances, routes, rateLimits, openCircuits, downInstances, calls, totalCost, appliedVersion, latestVersion}`
+  - `GET /admin/api/overview` → `{services, instances, routes, rateLimits, openCircuits, downInstances, calls, totalCost, appliedVersion, latestVersion, requestCount, errorCount, errorRate, qps, p50Ms, p95Ms, p99Ms}`
   - `GET /admin/api/services` → `[{name, adapterType, loadBalancer, enabled, instances:[{name, baseUrl, modelName, weight, enabled, health, circuitState}]}]`
   - `GET /admin/api/routes` → `[{modelAlias, service, priority, enabled}]`
   - `GET /admin/api/ratelimits` → `[{scope, target, algorithm, limit, windowMs, warmupMs}]`
   - `GET /admin/api/circuits` → `[{instance, state, failureRate, windowRequests, windowFailures, openedAtMillis, health}]`
+
+> **QPS / 错误率 / P95 从哪来（审核发现的缺口）**：spec §5.10 把总览页定义为「QPS、错误率、P95、活跃实例、熔断打开数」，
+> 而 `call_record` 里**没有** 429/503（那些请求在准入阶段就被拒，从不写历史），所以用数据库聚合会漏掉错误。
+> 正确来源是 `MeterRegistry` 里的 `gateway.request.duration` timer：
+> - `requestCount` = 该 timer 的 `count()`
+> - `errorCount` = 所有 `outcome != success` 的 timer 的 count 之和
+> - `errorRate` = errorCount / requestCount
+> - `qps` = requestCount / **进程运行秒数**（`ManagementFactory.getRuntimeMXBean().getUptime()/1000`）—— 这是「平均 QPS」，
+>   报告与页面都这么标注，不假装是瞬时 QPS
+> - `p50Ms` / `p95Ms` / `p99Ms` = `timer.takeSnapshot().percentileValues()` 里对应分位的值（`MetricsRecorder` 已
+>   `publishPercentiles(0.5, 0.95, 0.99)`）
+> 注意 `MeterRegistry.find(...).timers()` 返回**每个标签组合**一个 timer（每个 instance × adapter × stream × outcome），
+> 汇总时要把它们全部加总，而不是只取第一个。
 
 - [ ] **Step 1: 写测试**
 
@@ -118,6 +134,21 @@ class AdminStateApiTest {
                 .jsonPath("$.instances").isEqualTo(1)
                 .jsonPath("$.routes").isEqualTo(1)
                 .jsonPath("$.rateLimits").isEqualTo(1);
+    }
+
+    @Test
+    void overviewCarriesTheHeadlineMetricsTheSpecAsksFor() {
+        client().get().uri("/admin/api/overview")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.requestCount").isNumber()
+                .jsonPath("$.errorCount").isNumber()
+                .jsonPath("$.errorRate").isNumber()
+                .jsonPath("$.qps").isNumber()
+                .jsonPath("$.p50Ms").isNumber()
+                .jsonPath("$.p95Ms").isNumber()
+                .jsonPath("$.p99Ms").isNumber();
     }
 
     @Test
@@ -409,7 +440,10 @@ git commit -m "feat(console): vue 3 + vite scaffold with element-plus and hash r
 **Interfaces:**
 - Consumes: `/admin/api/overview`、`/admin/api/services`、`/admin/api/routes`、`/admin/api/ratelimits`
 
-- [ ] **Step 1: `Overview.vue`** —— 顶部统计卡（services / instances / routes / rateLimits / openCircuits / downInstances / calls / totalCost），下方一张 ECharts 饼图（实例健康分布）与一张条形图（各服务实例数）
+- [ ] **Step 1: `Overview.vue`** —— 第一行是 spec §5.10 要求的五个数（QPS、错误率、P95、活跃实例、熔断打开数），
+  第二行是拓扑统计（services / routes / rateLimits / calls / totalCost）；下方一张 ECharts 饼图（实例健康分布）
+  与一张条形图（各服务实例数）。QPS 与 P95 旁边用小字标注「进程平均」与「P95 延迟」，不假装是瞬时值。
+
 - [ ] **Step 2: `Services.vue`** —— `el-table` 展示服务，展开行显示实例（baseUrl / modelName / weight / health / circuitState），health 用 `el-tag`（UP 绿 / DOWN 红 / UNKNOWN 灰）
 - [ ] **Step 3: `Routes.vue`** —— `el-table` 展示 modelAlias / service / priority / enabled
 - [ ] **Step 4: `RateLimits.vue`** —— `el-table` 展示 scope / target / algorithm / limit / windowMs / warmupMs
@@ -517,31 +551,71 @@ git commit -m "test: built console is served from the jar"
 
 **Files:**
 - Create: `scripts/loadtest/LoadTest.java`
+- Create: `scripts/loadtest/StubUpstream.java`
 - Create: `docs/loadtest/2026-12-24-loadtest.md`
 
 **Interfaces:**
-- `LoadTest.java` 单文件程序（JDK 17 `java scripts/loadtest/LoadTest.java` 直接运行）：参数 `--url`、`--requests`、`--concurrency`、`--body`、`--sse`；输出 total / ok / errors / rps / p50 / p95 / p99
+- `LoadTest.java` 单文件程序（JDK 17 `java scripts/loadtest/LoadTest.java` 直接运行）：参数
+  `--url`、`--requests`、`--concurrency`、`--body`、`--sse`、`--duration`；输出
+  total / ok / errors / rps / p50 / p95 / p99 / ttftP95
+- `StubUpstream.java` 单文件程序：**多线程**上游（`com.sun.net.httpserver.HttpServer` 自带线程池），支持
+  `/v1/chat/completions` 的非流式与 SSE，SSE 模式下**按 `--frame-delay-ms` 定时发帧并保持连接**（默认 20ms × 20 帧）
 
-- [ ] **Step 1: 写 `LoadTest.java`**
+> **为什么不能用 `scripts/fake-upstream.py` 压测（审核发现的坑）**：它是单线程 `HTTPServer` + HTTP/1.1 keep-alive，
+> 同一时刻只能服务一个连接；并发一上来，测到的是 stub 的排队时间，不是网关的。SSE 分支更是一次性把所有帧写完
+> 立刻关闭，TTFT 恒等于「读完整个响应」的时间。用它压测，`网关开销 = 网关 P99 − 直连 P99` 会被 stub 噪声淹没，
+> 违反 spec 的反目标「任何压测数字是编的或不可复现」。所以压测**自带一个多线程 stub**，`fake-upstream.py` 继续
+> 只服务 smoke 演练。
 
-用 `java.net.http.HttpClient` + `ExecutorService` 固定线程池做并发；每个请求测 `System.nanoTime()` 到响应体读完；收集所有耗时 → 排序算 p50/p95/p99；SSE 模式（`--sse`）测「读第一帧的时间」为 TTFT。
+- [ ] **Step 1: 写 `StubUpstream.java`**
 
-- [ ] **Step 2: 起网关 + stub，跑三组**
-  1. **直连 stub**（`--url http://127.0.0.1:19999/v1/chat/completions`）：基线
-  2. **网关 → stub**（`--url http://127.0.0.1:18080/v1/chat/completions`，model = gpt-4o-mini）：网关开销
-  3. **SSE 并发**（`--sse --concurrency 50`）：并发流
+`HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0)` + `setExecutor(Executors.newFixedThreadPool(200))`。
+`/v1/chat/completions`：
+- body 含 `"stream":true` → `Content-Type: text/event-stream`，用 `HttpExchange.getResponseBody()` 按
+  `frameDelayMs` 逐帧写出并 `flush()`，最后写 `data: [DONE]`；每次写出后 `Thread.sleep(frameDelayMs)`
+- 否则 → 固定 JSON（与 `StubUpstream.NON_STREAM_BODY` 同形），`Content-Length` 显式写出
 
-  记录机器规格：`Get-CimInstance Win32_Processor | Select Name`, `Win32_ComputerSystem.TotalPhysicalMemory`, `Get-CimInstance Win32_OperatingSystem.Caption`, `getconf`-like。
+- [ ] **Step 2: 写 `LoadTest.java`**
 
-- [ ] **Step 3: 写 `docs/loadtest/2026-12-24-loadtest.md`**
+`java.net.http.HttpClient`（`HttpClient.newBuilder().executor(...)`，连接池复用）+ 固定线程池并发。
+- 非流式：`send()` 到响应体读完，记 `System.nanoTime()` 差值
+- `--sse`：订阅 `BodySubscribers.ofLines()`，**读到第一帧即记 TTFT**，读完整个响应记总时长
+- 排序求 p50/p95/p99；输出一行 JSON 便于贴进报告
 
-内容：机器规格、被测路径、三组数字（表格）、如何复现（命令行）、结论（网关自身开销 = 网关 P99 − 直连 P99）。
+- [ ] **Step 3: 起网关 + 多线程 stub，跑五组**
 
-- [ ] **Step 4: Commit**
+| 组 | 命令 | 测什么 |
+|---|---|---|
+| 1 | 直连 stub 非流式，并发 50，1000 请求 | 基线延迟（上游本身） |
+| 2 | 网关非流式，同上 | 网关开销 = 组2 P99 − 组1 P99 |
+| 3 | 直连 stub SSE，并发 50 | 基线 TTFT |
+| 4 | 网关 SSE，并发 50 | 网关 TTFT 开销 |
+| 5 | 网关 SSE，并发 **从 50 阶梯升到 400**（每级 20s，记录成功率） | **可持续并发流数**（成功率 ≥ 99% 的最高一级） |
+
+每组之间重启网关（保证熔断/限流/内存都是干净的初始状态），并在报告里写明这一点。
+
+**内存数字**：每组前后各取一次网关进程的 `WorkingSet64`（`Get-Process java | Select WorkingSet64`），
+报告里给「起始 / 峰值 / 结束」。峰值在组 5 期间每 2 秒采一次取最大。
+
+**机器规格**（写进报告）：
+```powershell
+Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors
+[math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB, 1)
+(Get-CimInstance Win32_OperatingSystem).Caption
+java -version
+```
+
+- [ ] **Step 4: 写 `docs/loadtest/2026-12-24-loadtest.md`**
+
+必须包含：机器规格、被测路径（明确 stub 是多线程的、frame delay 20ms）、五组表格、
+**网关自身开销**（P99 差值与 TTFT 差值）、**可持续并发流数**、**内存起始/峰值/结束**、
+每条命令的完整复现方式、以及一句诚实的边界说明（单机 loopback、stub 不是真模型、数字仅用于对比网关开销）。
+
+- [ ] **Step 5: Commit**
 
 ```bash
 git add -A
-git commit -m "test(load): real load numbers with machine spec and repro command"
+git commit -m "test(load): concurrent stub, five-run load report with memory and sse concurrency"
 ```
 
 ---
@@ -570,4 +644,20 @@ git commit -m "docs: architecture, console docs and the résumé bullet"
 - 覆盖：spec §2 目标 9（Vue 控制台 8 页）与 §6 压测（真实数字 + 机器规格 + 复现命令）落地；§2 目标 10 的规模数字按实际记录。
 - 与 spec 的偏差（如实写进 ARCHITECTURE）：预热装饰器未实现、`gateway_circuit_state` / `gateway_fallback` 两个指标未实现 —— 这两处在 W3/W4 的 README 已写明，W5 文档不再重复承诺。
 - 控制台不引登录页（spec 明确）；token 存 sessionStorage。
-- 压测不做 k6（本机没有），用单文件 Java 程序 —— 只要数字可复现、机器规格写清，就满足 spec §6 的要求。
+
+- **审核发现的 3 个缺口与处置**（都是计划原有缺陷）：
+  1. **压测用的 stub 会毁掉数字。** `scripts/fake-upstream.py` 是单线程 `HTTPServer` + HTTP/1.1 keep-alive，
+     一次只服务一个连接；SSE 分支把所有帧写完立刻关闭。用它压测，`网关开销 = 网关 P99 − 直连 P99` 会被 stub
+     的排队噪声吞掉，TTFT 恒等于「读完整响应」。这直接撞上 spec 的反目标「任何压测数字是编的或不可复现」。
+     **处置**：压测自带 `scripts/loadtest/StubUpstream.java` —— `com.sun.net.httpserver`（自带线程池，200 线程）、
+     SSE 按 `--frame-delay-ms` 逐帧 flush 并保持连接。`fake-upstream.py` 继续只服务 smoke 演练。
+  2. **总览页缺 spec §5.10 定义的三个数。** 计划的 overview payload 里没有 QPS / 错误率 / P95。
+     **处置**：payload 加 `requestCount` / `errorCount` / `errorRate` / `qps` / `p50Ms` / `p95Ms` / `p99Ms`，
+     数据来自 `MeterRegistry` 的 `gateway.request.duration`（**不是** `call_record` —— 429/503 从不写历史，
+     用数据库聚合会漏掉错误）。`qps` 明确标注是「进程运行期平均」，不是瞬时值；P95 取 timer 的
+     `takeSnapshot().percentileValues()`（`MetricsRecorder` 已 `publishPercentiles(0.5, 0.95, 0.99)`）。
+     Overview 页第一行就是这五个数。
+  3. **压测缺 spec §6 要求的两个数字。** 原计划只有 P99 差值与 RPS，没有「SSE 可持续并发流数」，也没有内存。
+     **处置**：压测从三组扩到五组，其中第五组是 **SSE 并发阶梯**（50 → 400，每级 20s，取成功率 ≥ 99% 的最高一级）；
+     内存取网关进程 `WorkingSet64` 的起始/峰值/结束（峰值在阶梯测试期间每 2s 采样）。
+     报告里加一段边界说明：单机 loopback、stub 不是真模型、数字只用于对比网关开销。
