@@ -10,6 +10,9 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.reactive.server.WebTestClient;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class GatewayEndToEndTest {
 
@@ -100,5 +103,28 @@ class GatewayEndToEndTest {
                 .exchange()
                 .expectStatus().isOk()
                 .expectHeader().valueEquals("X-Request-Id", "req-123");
+    }
+
+    @Test
+    void streamChatReturnsSseFramesAndDone() throws Exception {
+        java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
+        java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create("http://127.0.0.1:" + port + "/v1/chat/completions"))
+                .header("Content-Type", "application/json")
+                .POST(java.net.http.HttpRequest.BodyPublishers.ofString(
+                        "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                                + "\"stream\":true}"))
+                .build();
+
+        java.net.http.HttpResponse<String> response =
+                http.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.headers().firstValue("Content-Type").orElse("").startsWith("text/event-stream"));
+        String body = response.body();
+        assertTrue(body.contains("\"object\":\"chat.completion.chunk\""));
+        assertTrue(body.contains("\"content\":\"你\""));
+        assertTrue(body.contains("\"finish_reason\":\"stop\""));
+        assertTrue(body.endsWith("data: [DONE]\n\n"));
     }
 }
