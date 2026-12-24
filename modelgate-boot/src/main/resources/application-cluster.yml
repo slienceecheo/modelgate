@@ -1,0 +1,48 @@
+spring:
+  application:
+    name: modelgate
+  datasource:
+    # Shared H2 outside the JVM, so two replicas see the same config_version table.
+    url: jdbc:h2:tcp://127.0.0.1:9092/modelgate
+    driver-class-name: org.h2.Driver
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 6379
+
+server:
+  address: 127.0.0.1
+  # overridden per replica with --server.port=18081 / 18082
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: prometheus,health
+  endpoint:
+    prometheus:
+      enabled: true
+
+gateway:
+  redis:
+    enabled: true
+  admin:
+    token: "cluster-admin-token"
+  bootstrap:
+    services:
+      - name: openai-svc
+        adapter-type: openai
+        enabled: true
+    instances:
+      - name: openai-1
+        service: openai-svc
+        base-url: http://127.0.0.1:19999
+        model-name: gpt-4o-mini
+        enabled: true
+    routes:
+      - model-alias: gpt-4o-mini
+        service: openai-svc
+        enabled: true

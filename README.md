@@ -286,6 +286,12 @@ and no API key. Ctrl+C stops both.
 `-am` on `spring-boot:run` would also try to launch the parent POM, which has no main class; that is why the
 smoke script goes through the jar.
 
+**Two replicas.** `scripts\run-cluster-demo.ps1` starts a shared H2 over TCP, a Redis container, a stub
+upstream and two gateway JVMs (profile `cluster`, ports 18081 / 18082), then checks the three things that only
+a real multi-replica setup shows: a config version published on one replica reaches the other through the
+Redis broadcast; with Redis stopped the reconciler still converges; and request counters are per replica. The
+record of one run is in [`docs/cluster-demo.md`](docs/cluster-demo.md).
+
 Non-streaming:
 
 ```bash
