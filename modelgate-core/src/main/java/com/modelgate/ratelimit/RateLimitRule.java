@@ -8,7 +8,8 @@ package com.modelgate.ratelimit;
  * @param algorithm which limiter to use; blank means {@code sliding-window}
  * @param limit     requests allowed per window
  * @param windowMs  window length in milliseconds
- * @param warmupMs  reserved for the warm-up decorator; not read by any limiter yet
+ * @param warmupMs  if positive, the limit ramps up from 1 to {@code limit} over this many milliseconds
+ *                  starting at the rule's first request; 0 means no ramp
  */
 public record RateLimitRule(
         String scope,

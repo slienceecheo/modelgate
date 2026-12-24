@@ -163,7 +163,9 @@ services, routes, rate limits, circuits & health, API keys, call history, usage 
 - **Retries on streaming.** `retryMaxAttempts` applies to the non-streaming path only: once a stream has
   emitted a chunk the caller has seen the start of an answer, and replaying it would duplicate or contradict
   that. The streaming budgets *are* enforced (see "one request" above).
-- **Warm-up rate limiter.** `warmupMs` is part of the rule schema but no algorithm reads it.
+- **Warm-up beyond the rate limiter.** `warmupMs` ramps a rule's limit from 1 up to the configured value over
+  its window, starting at the rule's first request; there is no connection-pool or JIT pre-warm, and the ramp
+  is client-side (it does not coordinate across replicas).
 - **`gateway.circuit_state` and `gateway.fallback` meters.** Circuit state is a pull-type gauge with a
   different collection model, and there is no fallback routing (the breaker refuses a request, it does not
   send it elsewhere).

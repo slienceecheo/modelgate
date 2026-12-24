@@ -27,6 +27,13 @@ name or `*`) or `api_key` (target: a key identity or `*`). The api-key identity 
 characters of the request's `X-Api-Key` SHA-256 — never the raw secret, which must not appear in a Redis key
 name. A request with no `X-Api-Key` skips api-key rules entirely.
 
+**Warm-up.** `warmupMs > 0` wraps the limiter in a decorator that scales the limit down until the window has
+elapsed: at time `t` after the rule's first request the effective limit is `floor(limit * t / warmupMs)`, at
+least 1, reaching the configured value at `t = warmupMs`. The point is a cold start — a freshly added instance
+should not take full traffic the instant it becomes eligible. The ramp is measured from the first request for
+that rule (not process start), and a refusal during the ramp still reports the configured limit in
+`x-ratelimit-limit-requests`. The decorator wraps any of the five algorithms.
+
 **Order and cost.** api-key rules are evaluated before instance rules. A refusal returns `429` with
 `Retry-After`, and **charges already made are not rolled back**: a request rejected by an instance rule has
 still consumed its caller's api-key budget. Buffering charges to roll them back needs a compensating write per
@@ -393,7 +400,9 @@ Errors use the OpenAI envelope: `{"error":{"message","type","code"}}`. Status co
   is optional. Set it to `true` and `/v1/**` requires a registered key (`401 invalid_api_key` otherwise).
 - No retries on streaming: `retry-max-attempts` applies to the non-streaming path only, because a stream that
   has emitted a chunk cannot be replayed.
-- No warm-up decorator: `warmupMs` is part of the schema but no algorithm reads it.
+- No warm-up *beyond* the rate limiter: `warmupMs` ramps a rule's limit up from 1 over its window, but there
+  is no connection-pool or JIT pre-warm of an instance, and the ramp is client-side (it does not coordinate
+  across replicas).
 - No fallback routing: the breaker refuses a request, it does not send it to another instance.
 - No `gateway.circuit_state` / `gateway_fallback` meters (see Observability).
 - No tools, multimodal content parts, `response_format`, or `n`. A content array is rejected with a clear
