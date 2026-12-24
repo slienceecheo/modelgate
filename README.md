@@ -250,6 +250,13 @@ has no effect today — health is decided by the active probe (see below).
 `X-Affinity-Key` on a request pins it to one endpoint under the `rendezvous` policy; without it that policy
 behaves like `swrr`.
 
+**Data-plane authentication is opt-in.** `gateway.auth.enabled` defaults to `false`, which is the behaviour
+every earlier version had: `X-Api-Key` is optional and only feeds the `api_key`-scoped rate-limit rules. With it
+on, `/v1/**` requires an `X-Api-Key` whose identity (the same 16-hex SHA-256 truncation the limiter uses) is a
+registered, enabled row in `api_key`; anything else is `401 invalid_api_key`. Keys registered through
+`POST /admin/api/apikeys` are usable on the next request — the allow-list is a snapshot refreshed on every
+admin write, not a per-request database lookup.
+
 ## Running
 
 ```powershell
@@ -374,8 +381,8 @@ Errors use the OpenAI envelope: `{"error":{"message","type","code"}}`. Status co
 ## What this gateway does not do
 
 - No login page or user model: one shared token, held in `sessionStorage`. No RBAC.
-- No authentication on the data plane: keys can be registered, but no request is rejected for a missing or
-  unknown `X-Api-Key` yet.
+- No authentication unless you turn it on: `gateway.auth.enabled=false` by default, in which case `X-Api-Key`
+  is optional. Set it to `true` and `/v1/**` requires a registered key (`401 invalid_api_key` otherwise).
 - No retries: `retry-max-attempts` is part of the schema but no code reads it.
 - No warm-up decorator: `warmupMs` is part of the schema but no algorithm reads it.
 - No fallback routing: the breaker refuses a request, it does not send it to another instance.

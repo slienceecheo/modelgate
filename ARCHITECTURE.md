@@ -23,7 +23,8 @@ adapter — adding a protocol is a new class in `modelgate-adapters` plus a conf
 POST /v1/chat/completions
   │
   ├─ RequestIdWebFilter     assigns/echoes X-Request-Id, records the start timestamp
-  ├─ ApiKeyIdentity         X-Api-Key → 16-hex identity (used by api_key rate-limit rules; no auth gate yet)
+  ├─ DataPlaneAuthFilter    when gateway.auth.enabled: X-Api-Key must be a registered identity, else 401
+  ├─ ApiKeyIdentity         X-Api-Key → 16-hex identity (used by api_key rate-limit rules)
   │
   ├─ RouteResolver          model alias → service → candidate instance views
   ├─ CandidateSelector      filter health → pick (load balancer) → tryAcquire the circuit permit
@@ -166,6 +167,7 @@ services, routes, rate limits, circuits & health, API keys, call history, usage 
   send it elsewhere).
 - **Tool calling, multimodal content parts, `response_format`, `n`.** Out of scope per the design; a content
   array is rejected with a clear message rather than silently flattened.
-- **Authentication on the data plane.** `api_key` rows can be registered and listed; no request is rejected
-  for a missing or unknown key yet.
+- **Authentication on the data plane by default.** It exists but is off (`gateway.auth.enabled=false`), which
+  is the documented default; turn it on and `/v1/**` demands a registered key. What is not there is any
+  per-key quota or billing — the identity is used for rate-limit scoping only.
 - **PII, audit log, RBAC, Kubernetes operator.**

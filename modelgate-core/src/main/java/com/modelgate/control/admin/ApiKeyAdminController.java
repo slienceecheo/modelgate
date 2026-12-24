@@ -33,10 +33,13 @@ public class ApiKeyAdminController {
 
     private final ApiKeyRepository repository;
     private final ObjectMapper mapper;
+    private final com.modelgate.access.ApiKeyGate gate;
 
-    public ApiKeyAdminController(ApiKeyRepository repository, ObjectMapper mapper) {
+    public ApiKeyAdminController(ApiKeyRepository repository, ObjectMapper mapper,
+            com.modelgate.access.ApiKeyGate gate) {
         this.repository = repository;
         this.mapper = mapper;
+        this.gate = gate;
     }
 
     @GetMapping("/admin/api/apikeys")
@@ -94,6 +97,9 @@ public class ApiKeyAdminController {
                         return error(response, HttpStatus.CONFLICT, "duplicate_key", "this key is already registered");
                     }
                     ApiKeyRepository.ApiKeyRow row = created.get();
+                    // A key registered here is usable on the data plane at once: the allow-list is a snapshot
+                    // refreshed on every admin write, not a per-request database lookup.
+                    gate.refresh();
                     ObjectNode out = mapper.createObjectNode();
                     out.put("id", row.id());
                     out.put("keyHash", row.keyHash());
@@ -112,6 +118,7 @@ public class ApiKeyAdminController {
                     if (deleted == 0) {
                         return error(response, HttpStatus.NOT_FOUND, "unknown_key", "no such api key: " + id);
                     }
+                    gate.refresh();
                     response.setStatusCode(HttpStatus.NO_CONTENT);
                     return Mono.empty();
                 });
