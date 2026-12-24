@@ -240,19 +240,99 @@
 
 ---
 
+## 10.5 流式超时：一个编译能过但静默失效的 API 陷阱 ★★
+
+**问**：上游一直不吐 token，网关会怎样？
+
+**答**：
+> 现在会 504 超时。`firstTokenTimeoutMs` 限第一个 chunk 等多久，`idleTimeoutMs` 限 chunk 之间的间隔。超时归为上游故障——进熔断器、计成 `upstream_timeout` / `upstream_idle_timeout`，不是 `rejected`。
+
+**追问：这个实现有什么坑？**（**这题答好了很加分**）
+> 我第一版写的是 `timeout(Duration, chunk -> Mono.delay(...))`。编译通过，测试里**挂住 5 秒**才发现超时根本没生效。
+>
+> 原因是 `Flux` 没有 `(Duration, Function)` 这个重载——编译器把 lambda 当成了 `Publisher`，匹配到了 `timeout(Duration, Publisher)`，而那个重载的语义是「超时就用这个流**替换**」而不是报错。正确做法是 publisher 形式：`timeout(Mono.delay(budget).then(Mono.error(...)), chunk -> ...)`。
+>
+> 我是靠「把补丁删掉，测试应挂」的负向验证确认测试不是空转的。
+
+**代码**：`pipeline/ChatPipeline.java` 的 `streamChunks`，`pipeline/UpstreamTimeoutException.java`。
+
+---
+
+## 10.6 重试：边界比实现重要 ★★
+
+**问**：失败重试怎么做的？
+
+**答**：
+> `retryMaxAttempts` 是总尝试次数（2 = 一次正常 + 一次重试）。
+>
+> 重试最危险的是重试了不该重试的东西，所以策略集中在 `RetryPolicy`：
+> - **能重试**：连接失败、5xx、我们自己的首字/空闲超时（上游的责任）
+> - **不能重试**：4xx（调用方的错，重发还是错）、429（配额拒绝，重试就把限流的意义搞没了）、解码失败（重试大概率还是同一个坏 body）
+>
+> 每次重试**换一个没试过的实例**，不然只是把同一个坏端点打两次。
+
+**追问：流式会重试吗？**
+> **不会，故意的。** 一个 chunk 出去之后，调用方已经看到了答案的开头，重放会重复或矛盾。所以 `retryMaxAttempts` 只作用于非流式路径。
+
+**追问：重试会让错误率虚高吗？**
+> 我特意处理了：重试后成功的请求只记**一次成功**，不是「一次失败 + 一次成功」。失败的尝试会进熔断器、也会加 `gateway.request.retry` 计数，但调用方看到的结果只记一次。不然开了重试的网关错误率会难看得很。
+
+**代码**：`pipeline/RetryPolicy.java`、`ChatPipeline.completeAttempt`。
+
+---
+
+## 10.7 预热限流：装饰器 ★
+
+**问**：新实例刚上线，流量全打过来怎么办？
+
+**答**：
+> 限流规则有 `warmupMs`——有值时 limit 从 1 线性涨到配置值，`t` 时刻是 `floor(limit * t / warmupMs)`，最小 1。从**这条规则的第一次请求**开始算，不是进程启动。
+>
+> 实现是个装饰器 `WarmUpLimiter`：它只改传给底层限流器的 limit，所以五个算法都能套（本地窗口、Redis 窗口、令牌桶、漏桶）。
+
+**追问：为什么最小是 1，不是 0？**
+> limit=0 意味着全部拒绝——那不是预热，是故障。
+
+**追问：预热期间被拒了，响应头里的 limit 是多少？**
+> 报告的还是**配置的** limit（比如 10），不是缩放后的 3。否则调用方会以为自己的配额只有 3。
+
+**代码**：`ratelimit/WarmUpLimiter.java`、`RateLimiterRegistry.forRule`。
+
+---
+
+## 10.8 两个真实副本：把「设计过」变成「见过它工作」★★
+
+**问**：控制面多副本你是怎么验证的？
+
+**答**（这个故事很值钱）：
+> 一开始只做了单元测试——手工调 `onMessage`、Redis template 传 null。后来我意识到那条**发布 → 订阅 → 重载**的链路从来没真正跑过。
+>
+> 于是我起了两个真实进程：两个 JVM 共享一个 H2 TCP 数据库和真实 Redis。验证三件事：
+> 1. A 发布配置，B **两秒内**收到——日志毫秒级对齐，走的是 Redis 订阅的 `ioEventLoop` 线程（2 秒在 5 秒对账间隔内，所以只能是广播）
+> 2. 把 Redis 停掉再发布，B 仍然收敛——走的是对账器的 `parallel-1` 线程（另一条完全不同的路径）
+> 3. 请求只发 A，B 的 `requestCount` 保持 0（指标是进程级的）
+>
+> 第一次还失败了：profile 没打进 jar，两个副本各跑了一个内存库。是 Flyway 日志里那行 `jdbc:h2:mem:` 让我发现的。还有 H2 的 TCP server 要 `-ifNotExists` 才允许远程建库。
+
+**代码**：`application-cluster.yml`、`scripts/run-cluster-demo.ps1`、`docs/cluster-demo.md`。
+
+---
+
 ## 11. 代码里「知道但没做」的（诚实清单）★
 
 **问**：这个项目有什么不足？
 
 **答**（主动说，别等对方挖）：
-> 有五个配置字段代码里没人读：`firstTokenTimeoutMs`、`idleTimeoutMs`、`retryMaxAttempts`、`healthFailureThreshold`、`warmupMs`。
+> 现在只剩下三处：
 >
-> 前三个是真缺口——上游不吐 token 时网关会一直挂着。第四个是**有意的**：被动健康会在熔断器攒够样本前把实例摘掉，所以不用。第五个是预热限流，还没做。
+> 1. `healthFailureThreshold` 是**有意**不用的——被动健康检查会在熔断器攒够样本前就把实例摘掉，导致熔断永远不触发。所以健康只由主动探针决定。
+> 2. 重试只做了一半：非流式会重试（5xx / 连接失败 / 超时，换实例），**流式故意不重试**——一个 chunk 出去之后，调用方已经看到答案开头，重放会重复或矛盾。
+> 3. 真多副本的压测没做：我起了两个进程验证了配置广播、对账和每副本计数（`docs/cluster-demo.md`），但没有在两个副本上跑过压测。
 >
-> 另外数据面还没有鉴权：api_key 能注册，但没有请求因为没带 key 被拒。
+> 另外文档里列了更远的东西没做：Docker 打包还没有；`gateway.circuit_state` / `gateway.fallback` 两个指标没实现（后者是因为没有 fallback 路由）；tool calling、多模态、`response_format` 按 spec 明确不做。
 
-**追问：下一步做什么？**
-> 流式超时。它是 WebFlux 的真问题——`Flux.timeout()` 在流上怎么表现、取消怎么往上游传、超时后探针 permit 有没有释放。
+**追问：这一步是先做哪个？**
+> 已经做完了：流式首字/空闲超时（`firstTokenTimeoutMs` / `idleTimeoutMs`）、数据面鉴权（带开关）、重试、预热限流、真实多副本演练——这些在两周内一口气补齐的。每补一个都配了测试：超时 4 单测 + 2 e2e，重试 7 策略测试 + 1 流式不重试 + 1 e2e，预热 6 单测 + 1 e2e，多副本一整套脚本记录。
 
 ---
 
@@ -290,7 +370,12 @@
 | 指标 | 分位数来自无标签计时器，计数来自 outcome counter |
 | 429 不落库 | 所以不能从 call_record 算错误率 |
 | 安全 | `PathPattern` 匹配，不是字符串前缀 |
-| 压测 | 自带多线程 stub；200 路流式；首字 +2ms |
+| 数据面鉴权 | 默认关；开了就验 `X-Api-Key` 的 16 位 identity |
+| 流式超时 | 首字/空闲分开；`Flux.timeout` 的 publisher 形式（Duration 那个会静默失效） |
+| 重试 | 只重试首字前的上游故障、换实例；流式不重试 |
+| 预热 | limit 从 1 线性涨到配置值；按规则、从首次请求算 |
+| 多副本 | 两个进程实测：广播毫秒级、对账兜底、计数器各算各的 |
+| 压测 | 固定开销 +2~4ms；自身计算 5.4µs；200 路流式；50 并发是排队 |
 
 ---
 
