@@ -323,10 +323,13 @@ Eight pages, each fed only by the API below — no hard-coded numbers:
 gateway costs. The measured numbers, the machine they were measured on, and the reproduction commands are in
 [`docs/loadtest/2026-12-24-loadtest.md`](docs/loadtest/2026-12-24-loadtest.md). Headline, on loopback:
 
-- non-streaming, 50 in flight: 1368 req/s direct vs 753 through the gateway; p50 +17 ms — but the gateway's own
-  CPU is only ~5 µs per request (measured; see the report), so that delta is the extra HTTP hop queueing behind
-  a single-threaded stub, not the gateway's JSON work
-- streaming, 50 concurrent: time to first token p50 +2 ms (1 → 3 ms), throughput within noise
+- **fixed cost, measured at 1–20 in flight: p50 +2 to +4 ms.** Both legs against the same multi-threaded stub,
+  so neither side's queue explains the other.
+- at 50 in flight the delta grows to +13 to +18 ms and throughput halves (2075 → 1084 req/s): two HTTP
+  exchanges in flight instead of one, on one machine. That is the extra hop, not CPU.
+- the gateway's own JSON + metric arithmetic is **~5.4 µs per request** (probe in
+  `modelgate-boot/src/test/java/com/modelgate/perf/`), so it is not what the milliseconds are made of.
+- streaming, 10 concurrent: time to first token p50 +3 ms (1 → 4 ms), throughput within noise
 - sustained streaming concurrency (success ≥ 99%): **200 streams**; 400 drops to 4.7% errors with p50 at 613 ms
 - gateway working set ≈ 540–556 MB with default heap, moves ~15 MB under 200 concurrent requests
 
