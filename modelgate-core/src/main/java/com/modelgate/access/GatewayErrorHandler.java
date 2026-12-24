@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.modelgate.observe.MetricsRecorder;
 import com.modelgate.pipeline.RateLimitExceededException;
 import com.modelgate.pipeline.UpstreamException;
+import com.modelgate.pipeline.UpstreamTimeoutException;
 import com.modelgate.route.ModelNotFoundException;
 import com.modelgate.route.NoAvailableInstanceException;
 import org.slf4j.Logger;
@@ -133,6 +134,12 @@ public class GatewayErrorHandler implements ErrorWebExceptionHandler {
         }
         if (throwable instanceof NoAvailableInstanceException) {
             return new Mapping(503, "server_error", "no_available_instance", "no available instance");
+        }
+        if (throwable instanceof UpstreamTimeoutException timeout) {
+            return new Mapping(504, "server_error",
+                    timeout.phase() == UpstreamTimeoutException.Phase.FIRST_TOKEN
+                            ? "upstream_timeout" : "upstream_idle_timeout",
+                    "upstream timed out");
         }
         if (throwable instanceof UpstreamException) {
             return new Mapping(502, "server_error", "upstream_error", "upstream request failed");

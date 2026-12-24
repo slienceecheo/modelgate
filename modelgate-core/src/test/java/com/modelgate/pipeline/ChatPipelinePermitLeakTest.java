@@ -67,7 +67,8 @@ class ChatPipelinePermitLeakTest {
                 new com.modelgate.observe.MetricsRecorder(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
                 new com.modelgate.observe.CallRecorder(null, new com.modelgate.observe.MetricsRecorder(
                         new io.micrometer.core.instrument.simple.SimpleMeterRegistry())),
-                com.modelgate.observe.PricingService.inMemory(null));
+                com.modelgate.observe.PricingService.inMemory(null),
+                HOLDER);
 
         Thread.sleep(300);
         CanonicalChatRequest request = new CanonicalChatRequest("m",

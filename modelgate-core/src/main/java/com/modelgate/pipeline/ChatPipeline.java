@@ -1,5 +1,6 @@
 package com.modelgate.pipeline;
 
+import com.modelgate.control.ConfigSnapshot;
 import com.modelgate.observe.CallRecord;
 import com.modelgate.observe.CallRecorder;
 import com.modelgate.observe.MetricsRecorder;
@@ -24,6 +25,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
@@ -57,10 +59,12 @@ public class ChatPipeline {
     private final MetricsRecorder metrics;
     private final CallRecorder callRecorder;
     private final PricingService pricing;
+    private final com.modelgate.control.SnapshotHolder holder;
 
     public ChatPipeline(RouteResolver resolver, CandidateSelector selector, AdapterRegistry adapters,
             UpstreamClient upstream, OutcomeRecorder recorder, RateLimitChain rateLimitChain,
-            MetricsRecorder metrics, CallRecorder callRecorder, PricingService pricing) {
+            MetricsRecorder metrics, CallRecorder callRecorder, PricingService pricing,
+            com.modelgate.control.SnapshotHolder holder) {
         this.resolver = resolver;
         this.selector = selector;
         this.adapters = adapters;
@@ -70,6 +74,7 @@ public class ChatPipeline {
         this.metrics = metrics;
         this.callRecorder = callRecorder;
         this.pricing = pricing;
+        this.holder = holder;
     }
 
     public Mono<CanonicalChatResponse> complete(CanonicalChatRequest request, String affinityKey,
@@ -161,7 +166,27 @@ public class ChatPipeline {
                 AtomicReference<Long> firstChunkAt = new AtomicReference<>(0L);
                 AtomicReference<Throwable> terminal = new AtomicReference<>();
 
+                // The two budgets are read from the snapshot in force at call time, not from a constructor
+                // parameter, so a config change takes effect on the next request.
+                ConfigSnapshot.Tunables tunables = holder.currentTunables();
+                Duration firstTokenBudget = Duration.ofMillis(Math.max(1, tunables.firstTokenTimeoutMs()));
+                Duration idleBudget = Duration.ofMillis(Math.max(1, tunables.idleTimeoutMs()));
+
                 return attempt.adapter().decodeStream(upstream.postStream(attempt.wire()))
+                        // Two budgets, two phases. `timeout(firstTimeout, nextTimeout)` is the Publisher form:
+                        // the first argument fires if the first element has not arrived within its window, the
+                        // function returns the signal to use for each gap *after* an element. (The Duration
+                        // overload would have been silently wrong: `timeout(Duration, Publisher)` replaces
+                        // the stream instead of raising an error.)
+                        .timeout(
+                                Mono.delay(firstTokenBudget)
+                                        .then(Mono.error(new UpstreamTimeoutException(
+                                                UpstreamTimeoutException.Phase.FIRST_TOKEN,
+                                                firstTokenBudget.toMillis()))),
+                                chunk -> Mono.delay(idleBudget)
+                                        .then(Mono.error(new UpstreamTimeoutException(
+                                                UpstreamTimeoutException.Phase.IDLE,
+                                                idleBudget.toMillis()))))
                         .onErrorMap(UpstreamClient::isTransportFailure,
                                 error -> new UpstreamException(502, "upstream unreachable", error))
                         // A stream that dies mid-flight (an abrupt close, a decode failure) is an upstream
@@ -259,6 +284,10 @@ public class ChatPipeline {
     }
 
     private static String errorCodeOf(Throwable terminal) {
+        if (terminal instanceof UpstreamTimeoutException timeout) {
+            return timeout.phase() == UpstreamTimeoutException.Phase.FIRST_TOKEN
+                    ? "upstream_timeout" : "upstream_idle_timeout";
+        }
         if (terminal instanceof UpstreamException upstream) {
             int status = upstream.status();
             if (status >= 400 && status < 500) {

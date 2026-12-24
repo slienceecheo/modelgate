@@ -237,10 +237,15 @@ gateway:
 ```
 
 Defaults: `enabled` `true`, `weight` `1`, `priority` `0`, `headers` empty, `load-balancer` `swrr`, `health-path`
-unset (no active probing). The `tunables` defaults are the values above. `first-token-timeout-ms` and
-`idle-timeout-ms` are the streaming budgets the pipeline will honour once the streaming timeouts land;
-`retry-max-attempts` is reserved for the same step. `health-failure-threshold` is part of the schema but has no
-effect today — health is decided by the active probe (see below).
+unset (no active probing). The `tunables` defaults are the values above.
+
+**The two streaming budgets are enforced.** `first-token-timeout-ms` bounds the wait for the first streamed
+chunk; `idle-timeout-ms` bounds the gap between chunks once the stream is under way. Exceeding either closes
+the stream with `504` and an error code of `upstream_timeout` or `upstream_idle_timeout`. A timeout counts as
+an upstream fault — the breaker sees it the same way it sees a 502, because an upstream that goes silent is at
+fault, not the caller. Both are read from the snapshot in force at call time, so a config change applies to the
+next request. `retry-max-attempts` is still schema-only. `health-failure-threshold` is part of the schema but
+has no effect today — health is decided by the active probe (see below).
 
 `X-Affinity-Key` on a request pins it to one endpoint under the `rendezvous` policy; without it that policy
 behaves like `swrr`.
@@ -363,11 +368,12 @@ Errors use the OpenAI envelope: `{"error":{"message","type","code"}}`. Status co
 `404` unknown model, `429` rate limited (with `Retry-After` and `x-ratelimit-*`), `502` upstream failure,
 `503` no reachable endpoint.
 
-## What M5 does not do
+## What this gateway does not do
 
 - No login page or user model: one shared token, held in `sessionStorage`. No RBAC.
 - No authentication on the data plane: keys can be registered, but no request is rejected for a missing or
   unknown `X-Api-Key` yet.
+- No retries: `retry-max-attempts` is part of the schema but no code reads it.
 - No warm-up decorator: `warmupMs` is part of the schema but no algorithm reads it.
 - No fallback routing: the breaker refuses a request, it does not send it to another instance.
 - No `gateway.circuit_state` / `gateway_fallback` meters (see Observability).

@@ -72,7 +72,8 @@ class ChatPipelineErrorTimingTest {
                 new RateLimitChain(new RateLimiterRegistry(RateLimiterFactory.forTest(null, false))),
                 metrics,
                 new CallRecorder(null, metrics),
-                PricingService.inMemory(null));
+                PricingService.inMemory(null),
+                HOLDER);
     }
 
     /**

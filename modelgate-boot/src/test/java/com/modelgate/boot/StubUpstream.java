@@ -65,6 +65,12 @@ public final class StubUpstream {
                                         return res.status(503).header("Content-Type", "application/json")
                                                 .sendString(Mono.just("{\"error\":\"upstream busy\"}")).then();
                                     }
+                                    // A streaming request that never produces a first frame: the gateway must
+                                    // cut it off with its first-token budget instead of hanging.
+                                    if (body.contains("\"content\":\"SILENT\"") && body.contains("\"stream\":true")) {
+                                        return res.header("Content-Type", "text/event-stream;charset=UTF-8")
+                                                .sendString(Mono.never()).then();
+                                    }
                                     if (body.contains("\"stream\":true")) {
                                         return res.header("Content-Type", "text/event-stream;charset=UTF-8")
                                                 .sendString(Mono.just(STREAM_BODY), StandardCharsets.UTF_8).then();

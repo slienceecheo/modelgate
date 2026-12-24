@@ -31,6 +31,8 @@ POST /v1/chat/completions
   ├─ ProtocolAdapter.encode canonical → the upstream's wire request
   ├─ UpstreamClient         WebClient POST (streaming or not); non-2xx → UpstreamException(502)
   ├─ ProtocolAdapter.decode / decodeStream → canonical chunks
+  ├─ stream timeouts        firstTokenTimeoutMs for the first chunk, idleTimeoutMs between chunks
+  │                         → UpstreamTimeoutException(504, upstream_timeout / upstream_idle_timeout)
   ├─ OpenAiSseBridge        canonical chunks → OpenAI-compatible SSE frames, terminal data: [DONE]
   └─ OutcomeRecorder        breaker, health, in-flight counters
      MetricsRecorder        gateway.request.duration{...}, gateway.request.latency, gateway.requests, ttft, tokens
@@ -156,6 +158,8 @@ services, routes, rate limits, circuits & health, API keys, call history, usage 
 
 ## Deliberately not done
 
+- **Retries.** `retryMaxAttempts` is part of the schema but no code reads it. The streaming budgets *are*
+  enforced (see "one request" above).
 - **Warm-up rate limiter.** `warmupMs` is part of the rule schema but no algorithm reads it.
 - **`gateway.circuit_state` and `gateway.fallback` meters.** Circuit state is a pull-type gauge with a
   different collection model, and there is no fallback routing (the breaker refuses a request, it does not
