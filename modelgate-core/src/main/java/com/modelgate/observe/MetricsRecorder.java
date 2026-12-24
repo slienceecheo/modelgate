@@ -132,6 +132,18 @@ public class MetricsRecorder {
         }
     }
 
+    public void recordRetry(String instance) {
+        try {
+            Counter.builder("gateway.request.retry")
+                    .description("Attempts that failed and were retried")
+                    .tag("instance", orEmpty(instance))
+                    .register(registry)
+                    .increment();
+        } catch (RuntimeException e) {
+            debug(e);
+        }
+    }
+
     public void recordClientDisconnect() {
         try {
             Counter.builder("gateway.client.disconnect").register(registry).increment();

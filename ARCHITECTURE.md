@@ -32,6 +32,7 @@ POST /v1/chat/completions
   ├─ ProtocolAdapter.encode canonical → the upstream's wire request
   ├─ UpstreamClient         WebClient POST (streaming or not); non-2xx → UpstreamException(502)
   ├─ ProtocolAdapter.decode / decodeStream → canonical chunks
+  ├─ retry (non-streaming)  5xx / transport / timeout, to an instance not yet tried, up to retryMaxAttempts
   ├─ stream timeouts        firstTokenTimeoutMs for the first chunk, idleTimeoutMs between chunks
   │                         → UpstreamTimeoutException(504, upstream_timeout / upstream_idle_timeout)
   ├─ OpenAiSseBridge        canonical chunks → OpenAI-compatible SSE frames, terminal data: [DONE]
@@ -159,8 +160,9 @@ services, routes, rate limits, circuits & health, API keys, call history, usage 
 
 ## Deliberately not done
 
-- **Retries.** `retryMaxAttempts` is part of the schema but no code reads it. The streaming budgets *are*
-  enforced (see "one request" above).
+- **Retries on streaming.** `retryMaxAttempts` applies to the non-streaming path only: once a stream has
+  emitted a chunk the caller has seen the start of an answer, and replaying it would duplicate or contradict
+  that. The streaming budgets *are* enforced (see "one request" above).
 - **Warm-up rate limiter.** `warmupMs` is part of the rule schema but no algorithm reads it.
 - **`gateway.circuit_state` and `gateway.fallback` meters.** Circuit state is a pull-type gauge with a
   different collection model, and there is no fallback routing (the breaker refuses a request, it does not

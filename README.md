@@ -244,8 +244,16 @@ chunk; `idle-timeout-ms` bounds the gap between chunks once the stream is under 
 the stream with `504` and an error code of `upstream_timeout` or `upstream_idle_timeout`. A timeout counts as
 an upstream fault — the breaker sees it the same way it sees a 502, because an upstream that goes silent is at
 fault, not the caller. Both are read from the snapshot in force at call time, so a config change applies to the
-next request. `retry-max-attempts` is still schema-only. `health-failure-threshold` is part of the schema but
-has no effect today — health is decided by the active probe (see below).
+**Retries are on, for the non-streaming path only.** `retry-max-attempts` is the total number of attempts (2
+= one try plus one retry). A retry is only allowed when the failure was before any bytes reached the caller and
+the upstream is at fault: a connection failure, a 5xx, or our own stream timeout. A 4xx is not retried (it is
+the caller's mistake), nor is a 429 (a quota refusal), nor a decode failure. **Streaming is never retried**: a
+stream that has emitted one chunk has already shown the caller the start of an answer. Each retry moves to an
+instance not yet tried for this request; a retried-then-succeeded request is counted once, as a success, and
+`gateway.request.retry` counts the attempts that were retried.
+
+`health-failure-threshold` is part of the schema but has no effect today — health is decided by the active
+probe (see below).
 
 `X-Affinity-Key` on a request pins it to one endpoint under the `rendezvous` policy; without it that policy
 behaves like `swrr`.
@@ -383,7 +391,8 @@ Errors use the OpenAI envelope: `{"error":{"message","type","code"}}`. Status co
 - No login page or user model: one shared token, held in `sessionStorage`. No RBAC.
 - No authentication unless you turn it on: `gateway.auth.enabled=false` by default, in which case `X-Api-Key`
   is optional. Set it to `true` and `/v1/**` requires a registered key (`401 invalid_api_key` otherwise).
-- No retries: `retry-max-attempts` is part of the schema but no code reads it.
+- No retries on streaming: `retry-max-attempts` applies to the non-streaming path only, because a stream that
+  has emitted a chunk cannot be replayed.
 - No warm-up decorator: `warmupMs` is part of the schema but no algorithm reads it.
 - No fallback routing: the breaker refuses a request, it does not send it to another instance.
 - No `gateway.circuit_state` / `gateway_fallback` meters (see Observability).

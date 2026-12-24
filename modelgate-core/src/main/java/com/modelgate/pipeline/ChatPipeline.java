@@ -77,12 +77,35 @@ public class ChatPipeline {
         this.holder = holder;
     }
 
+    /**
+     * One attempt and, on a retryable failure, the next one.
+     *
+     * <p>What may be retried is deliberately narrow. Only a failure that happened <em>before any bytes reached
+     * the caller</em>, and only for a fault the upstream owns: a connection failure or a 5xx. A 4xx is the
+     * caller's mistake and resending it just repeats the same error; a 429 is the caller's quota, and retrying
+     * it is how a rate limiter stops meaning anything. A stream that has already emitted a chunk can never be
+     * replayed — the caller has seen the start of an answer.
+     *
+     * <p>A request that was retried and then succeeded is counted once, as a success. The failed attempt still
+     * feeds that instance's breaker and increments `gateway.request.retry`, but it does not become a failure on
+     * the request; an error rate that counted gambles the caller never saw would be useless.
+     */
     public Mono<CanonicalChatResponse> complete(CanonicalChatRequest request, String affinityKey,
             String apiKeyId, String requestId) {
+        return Mono.defer(() -> completeAttempt(request, affinityKey, apiKeyId, requestId, 0,
+                new java.util.LinkedHashSet<>()));
+    }
+
+    private Mono<CanonicalChatResponse> completeAttempt(CanonicalChatRequest request, String affinityKey,
+            String apiKeyId, String requestId, int attemptIndex, java.util.Set<String> tried) {
         return Mono.defer(() -> {
-            Selection selection = selector.select(resolver.resolve(request.model()), affinityKey);
+            com.modelgate.route.RoutingPlan plan = resolver.resolve(request.model());
+            Selection selection = selectExcluding(plan, affinityKey, tried);
             InstanceView instance = selection.instance();
+            tried.add(instance.name());
             Exchange exchange = new Exchange(requestId, apiKeyId, request, instance, selection.adapterType(), false);
+            ConfigSnapshot.Tunables tunables = holder.currentTunables();
+            int maxAttempts = Math.max(1, tunables.retryMaxAttempts());
 
             return admit(selection, instance, apiKeyId).then(Mono.defer(() -> {
                 Attempt attempt;
@@ -97,6 +120,7 @@ public class ChatPipeline {
                 long start = System.nanoTime();
                 AtomicReference<CanonicalChatResponse> result = new AtomicReference<>();
                 AtomicReference<Throwable> terminal = new AtomicReference<>();
+
                 return upstream.post(attempt.wire())
                         .flatMap(response -> {
                             if (response.status() < 200 || response.status() >= 300) {
@@ -109,9 +133,8 @@ public class ChatPipeline {
                         })
                         .onErrorMap(UpstreamClient::isTransportFailure,
                                 error -> new UpstreamException(502, "upstream unreachable", error))
-                        // Same reasoning as the stream path: anything that escapes the upstream call without
-                        // being an UpstreamException would be timed twice — once by this pipeline's
-                        // `doFinally` and once by the error handler as an unclassified rejection.
+                        // Anything that escapes the upstream call without being an UpstreamException would be
+                        // timed twice — once here and once by the error handler as an unclassified rejection.
                         .onErrorMap(error -> !(error instanceof UpstreamException),
                                 error -> new UpstreamException(502, "upstream request failed", error))
                         .doOnNext(response -> {
@@ -123,26 +146,59 @@ public class ChatPipeline {
                             recorder.recordFailure(instance.name(), error);
                         })
                         .doFinally(signal -> {
-                            if (signal == SignalType.CANCEL) {
-                                metrics.recordRequest(instance.service(), instance.name(), selection.adapterType(),
-                                        false, MetricsRecorder.Outcome.CANCELLED, System.nanoTime() - start);
-                                metrics.recordClientDisconnect();
-                                return;
-                            }
-                            TokenUsage usage = TokenEstimator.preferReported(
-                                    result.get() == null ? null : result.get().usage(),
-                                    request, result.get() == null ? null : result.get().content());
-                            finish(exchange, signal == SignalType.ON_COMPLETE, terminal.get(), usage,
-                                    System.nanoTime() - start, null);
+                            recorder.exit(instance.name());
                             if (signal == SignalType.ON_ERROR) {
                                 recorder.release(instance.name());
                             }
-                            recorder.exit(instance.name());
+                        })
+                        .flatMap(response -> {
+                            // Success: this is the request's outcome, recorded exactly once.
+                            TokenUsage usage = TokenEstimator.preferReported(response.usage(), request,
+                                    response.content());
+                            finish(exchange, true, null, usage, System.nanoTime() - start, null);
+                            return Mono.just(response);
+                        })
+                        .onErrorResume(error -> {
+                            boolean canRetryAgain = attemptIndex + 1 < maxAttempts
+                                    && tried.size() < plan.candidates().size();
+                            if (!canRetryAgain || !RetryPolicy.isRetryable(error)) {
+                                finish(exchange, false, error, TokenEstimator.estimate(request, ""),
+                                        System.nanoTime() - start, null);
+                                return Mono.error(error);
+                            }
+                            metrics.recordRetry(instance.name());
+                            return completeAttempt(request, affinityKey, apiKeyId, requestId,
+                                    attemptIndex + 1, tried);
                         });
             }));
         });
     }
 
+    /**
+     * {@link CandidateSelector} over the candidates not yet tried. Exhausting the list is a
+     * {@link com.modelgate.route.NoAvailableInstanceException}, same as a topology with no live instance.
+     */
+    private Selection selectExcluding(com.modelgate.route.RoutingPlan plan, String affinityKey,
+            java.util.Set<String> exclude) {
+        if (exclude.isEmpty()) {
+            return selector.select(plan, affinityKey);
+        }
+        java.util.List<InstanceView> remaining = plan.candidates().stream()
+                .filter(candidate -> !exclude.contains(candidate.name()))
+                .toList();
+        return selector.select(new com.modelgate.route.RoutingPlan(
+                plan.adapterType(), remaining, plan.loadBalancer()), affinityKey);
+    }
+
+    /**
+     * Streaming is deliberately not retried, unlike {@link #complete}.
+     *
+     * <p>A retry is only safe when the caller has seen nothing yet. A stream that has emitted one chunk has
+     * already shown the beginning of an answer; replaying the exchange would either duplicate output or
+     * contradict it. Retrying a stream that <em>failed before its first chunk</em> would be safe in principle,
+     * but the distinction is invisible from the outside at the point the retry would have to be decided —
+     * {@code retryMaxAttempts} therefore applies to the non-streaming path only.
+     */
     public Flux<CanonicalStreamChunk> streamChunks(CanonicalChatRequest request, String affinityKey,
             String apiKeyId, String requestId) {
         return Flux.defer(() -> {
